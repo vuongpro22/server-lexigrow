@@ -1,10 +1,13 @@
 import User from '../models/User.js'
 import Class from '../models/Class.js'
+import { attachRoster, studentClassFilter } from './enrollment.service.js'
+import { getUserRoleCodes } from './rbac.service.js'
 import Subscription from '../models/Subscription.js'
 import SubscriptionPlan from '../models/SubscriptionPlan.js'
 import { getTeacherStudentQuota } from './studentQuota.service.js'
 import { findBestActiveSubscription, isBetterEffectiveTier } from '../utils/subscriptionTier.js'
 import { dayBoundary } from '../utils/learning.js'
+import { FREE_TEACHER_MAX_CLASSES, FREE_TEACHER_MAX_STUDENTS } from '../constants/teacherQuota.js'
 
 const planLimit = (plan, fallback) => Number.isFinite(plan?.dailyAiEssayLimit)
   ? plan.dailyAiEssayLimit
@@ -85,7 +88,7 @@ const isWithinTeacherCapacity = (studentId, classes, limit) => {
   return designated.includes(String(studentId))
 }
 
-export async function getUserEffectiveTier(userOrId) {
+export async function getUserEffectiveTier(userOrId, { targetRole: requestedRole } = {}) {
   const userId = typeof userOrId === 'object' ? userOrId._id || userOrId.id : userOrId
   const user = typeof userOrId === 'object' && userOrId.role ? userOrId : await User.findById(userId)
   if (!user) {
@@ -98,31 +101,45 @@ export async function getUserEffectiveTier(userOrId) {
     }
   }
 
+  const roles = await getUserRoleCodes(user)
+  const validRequestedRole = requestedRole === 'student' || requestedRole === 'teacher' ? requestedRole : null
+  const candidateRoles = validRequestedRole
+    ? [validRequestedRole]
+    : ['student', 'teacher'].filter(r => roles.includes(r))
+  const fallbackTargetRole = validRequestedRole
+    || ((user.role === 'student' || user.role === 'teacher')
+      ? user.role
+      : (candidateRoles[0] || user.role))
+
   const now = new Date()
+  const targetRoleFilter = candidateRoles.length > 1
+    ? { $in: candidateRoles }
+    : (candidateRoles[0] || fallbackTargetRole)
   const directSub = await findBestActiveSubscription(Subscription, {
     user: user._id,
-    targetRole: user.role,
+    targetRole: targetRoleFilter,
     status: 'active',
     startDate: { $lte: now },
     endDate: { $gte: now },
   })
+  const directRole = directSub?.targetRole || fallbackTargetRole
   let effectiveTier = directSub
-    ? toPersonalTier(directSub, await getPlanForSubscription(directSub, user.role))
+    ? toPersonalTier(directSub, await getPlanForSubscription(directSub, directRole))
     : null
 
-  if (user.role === 'student') {
-    const enrolledClasses = (await Class.find({
-      students: user._id,
-      status: 'active',
-    }).populate('teacher', 'name email accountStatus')).sort(classOrder)
+  const includeStudentSponsorship = roles.includes('student') && (!validRequestedRole || validRequestedRole === 'student')
+  if (includeStudentSponsorship) {
+    const enrolledClasses = (await Class.find(
+      await studentClassFilter(user._id, { status: 'active' })
+    ).populate('teacher', 'name email accountStatus')).sort(classOrder)
     for (const cls of enrolledClasses) {
       if (!cls.teacher || (cls.teacher.accountStatus && cls.teacher.accountStatus !== 'active')) continue
       const { subscription: teacherSub, limit } = await getTeacherStudentQuota(cls.teacher._id)
       if (!teacherSub) continue
-      const allTeacherClasses = await Class.find({
+      const allTeacherClasses = await attachRoster(await Class.find({
         teacher: cls.teacher._id,
         status: 'active',
-      }).sort({ createdAt: 1, _id: 1 })
+      }).sort({ createdAt: 1, _id: 1 }))
       if (!isWithinTeacherCapacity(user._id, allTeacherClasses, limit)) continue
       const teacherPlan = await getPlanForSubscription(teacherSub, 'teacher')
       const candidate = toSponsoredTier(cls, teacherSub, teacherPlan, limit)
@@ -131,14 +148,17 @@ export async function getUserEffectiveTier(userOrId) {
   }
 
   if (effectiveTier) return effectiveTier
-  const freePlan = await SubscriptionPlan.findOne({ targetRole: user.role, tier: 'free', isActive: true })
+  const freePlan = await SubscriptionPlan.findOne({ targetRole: fallbackTargetRole, tier: 'free', isActive: true })
   const freeLimit = planLimit(freePlan, 3)
   return {
     tier: 'free',
     source: 'free',
     planName: 'Free',
     dailyAiEssayLimit: freeLimit,
-    maxClasses: 1,
+    maxClasses: FREE_TEACHER_MAX_CLASSES,
+    ...(roles.includes('teacher') && (!validRequestedRole || validRequestedRole === 'teacher')
+      ? { maxSponsoredStudents: FREE_TEACHER_MAX_STUDENTS }
+      : {}),
     isUnlimitedAi: freeLimit === -1 || freeLimit >= 9999,
     features: [],
   }

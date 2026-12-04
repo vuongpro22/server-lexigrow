@@ -6,6 +6,7 @@ import SubscriptionPlan from '../src/models/SubscriptionPlan.js'
 import { assertStudentCapacity } from '../src/services/studentQuota.service.js'
 import { addStudent, handleJoinRequest } from '../src/controllers/class.controller.js'
 import { getUserEffectiveTier, timezoneDayStart } from '../src/services/tier.service.js'
+import { fakeEnrollmentModel, enrollmentRows, resetEnrollments, rosterOf, seedEnrollments } from './helpers/fakeEnrollment.js'
 
 const { getTeacherStudentQuota, quotaCheck } = vi.hoisted(() => ({
   getTeacherStudentQuota: vi.fn(),
@@ -13,6 +14,7 @@ const { getTeacherStudentQuota, quotaCheck } = vi.hoisted(() => ({
 }))
 vi.mock('../src/services/studentQuota.service.js', async (importOriginal) => ({ ...(await importOriginal()), getTeacherStudentQuota }))
 vi.mock('../src/services/aiQuota.service.js', () => ({ checkDailyEssayQuota: quotaCheck }))
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Class.js', () => ({ default: { distinct: vi.fn(), findById: vi.fn(), find: vi.fn() } }))
 vi.mock('../src/models/User.js', () => ({ default: { findOne: vi.fn(), findById: vi.fn() } }))
 vi.mock('../src/models/Subscription.js', () => ({ default: { findOne: vi.fn() } }))
@@ -22,7 +24,19 @@ vi.mock('../src/utils/auditLogger.js', () => ({ logAction: vi.fn() }))
 vi.mock('../src/services/notification.service.js', () => ({ createNotification: vi.fn() }))
 
 const roster = Array.from({ length: 30 }, (_, i) => String(i).padStart(3, '0'))
-const cls = () => ({ teacher: 'teacher', status: 'active', students: [], pendingStudents: ['new'], save: vi.fn() })
+const cls = () => ({ _id: 'class', teacher: 'teacher', status: 'active', save: vi.fn() })
+// The teacher's other active class holds the current roster; 'class' has one pending request.
+const setRoster = (ids) => {
+  fakeEnrollmentModel.deleteMany({ class: 'other-class' })
+  seedEnrollments('other-class', ids)
+}
+let teacherClassSeq = 0
+// Second Class.find in getUserEffectiveTier: the sponsoring teacher's active classes.
+const teacherClasses = (students) => {
+  const id = `teacher-class-${++teacherClassSeq}`
+  seedEnrollments(id, students)
+  return { sort: vi.fn().mockResolvedValue([{ _id: id, createdAt: new Date(1) }]) }
+}
 const res = () => ({ status: vi.fn().mockReturnThis(), json: vi.fn() })
 
 describe('student slots across active classes', () => {
@@ -32,21 +46,24 @@ describe('student slots across active classes', () => {
     User.findById.mockResolvedValue({ _id: 'student-1', role: 'student' })
     Subscription.findOne.mockReturnValue({ sort: vi.fn().mockResolvedValue({ maxSponsoredStudents: 30, tier: 'pro' }) })
     SubscriptionPlan.findOne.mockResolvedValue(null)
-    Class.distinct.mockResolvedValue(roster)
+    resetEnrollments()
+    seedEnrollments('class', ['new'], 'pending')
+    Class.distinct.mockResolvedValue(['other-class'])
+    setRoster(roster)
   })
   it('blocks pupil 31', async () => {
     await expect(assertStudentCapacity(cls(), ['new'])).rejects.toMatchObject({ statusCode: 403 })
-    expect(Class.distinct).toHaveBeenCalledWith('students', { teacher: 'teacher', status: 'active' })
+    expect(Class.distinct).toHaveBeenCalledWith('_id', { teacher: 'teacher', status: 'active' })
   })
   it('allows pupil 30 and deduplicates incoming pupils', async () => {
-    Class.distinct.mockResolvedValue(roster.slice(0, 29))
+    setRoster(roster.slice(0, 29))
     await expect(assertStudentCapacity(cls(), ['new', 'new'])).resolves.toBeUndefined()
   })
   it('allows the same pupil in another class at capacity', async () => {
     await expect(assertStudentCapacity(cls(), [roster[0]])).resolves.toBeUndefined()
   })
   it('checks the full roster on activation', async () => {
-    Class.distinct.mockResolvedValue(roster.slice(0, 29))
+    setRoster(roster.slice(0, 29))
     await expect(assertStudentCapacity(cls(), ['a', 'b'])).rejects.toMatchObject({ statusCode: 403 })
   })
   it('does not consume slots for inactive classes', async () => {
@@ -68,7 +85,7 @@ describe('student slots across active classes', () => {
     const next = vi.fn()
     await handleJoinRequest({ user: { _id: 'teacher' }, params: { id: 'class', studentId: 'new' }, body: { action: 'approve' } }, res(), next)
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 400 }))
-    expect(doc.pendingStudents).toEqual(['new'])
+    expect(rosterOf('class', 'pending')).toEqual(['new'])
     expect(doc.save).not.toHaveBeenCalled()
   })
   it('still allows rejecting a join request for an archived class', async () => {
@@ -77,17 +94,37 @@ describe('student slots across active classes', () => {
     const next = vi.fn()
     await handleJoinRequest({ user: { _id: 'teacher' }, params: { id: 'class', studentId: 'new' }, body: { action: 'reject' } }, res(), next)
     expect(next).not.toHaveBeenCalled()
-    expect(doc.save).toHaveBeenCalled()
-    expect(doc.pendingStudents).toEqual([])
+    expect(rosterOf('class', 'pending')).toEqual([])
+    expect(enrollmentRows({ class: 'class', student: 'new' })[0].status).toBe('removed')
   })
   it('uses the purchased quota rather than hardcoding 30', async () => {
     Subscription.findOne.mockReturnValue({ sort: vi.fn().mockResolvedValue({ maxSponsoredStudents: 100 }) })
     await expect(assertStudentCapacity(cls(), ['new'])).resolves.toBeUndefined()
   })
-  it('does not grant slots without a current paid subscription', async () => {
+  it('grants the free teacher plan up to 5 students without a paid subscription', async () => {
     Subscription.findOne.mockReturnValue({ sort: vi.fn().mockResolvedValue(null) })
-    Class.distinct.mockResolvedValue([])
-    await expect(assertStudentCapacity(cls(), ['new'])).rejects.toMatchObject({ statusCode: 403 })
+    Class.distinct.mockResolvedValue(['other-class'])
+    setRoster([])
+    await expect(assertStudentCapacity(cls(), ['new'])).resolves.toBeUndefined()
+
+    setRoster(['1', '2', '3', '4'])
+    await expect(assertStudentCapacity(cls(), ['fifth'])).resolves.toBeUndefined()
+
+    setRoster(['1', '2', '3', '4', '5'])
+    await expect(assertStudentCapacity(cls(), ['sixth'])).rejects.toMatchObject({ statusCode: 403 })
+  })
+  it('reports the free teacher classroom limits from the effective tier', async () => {
+    Subscription.findOne.mockReturnValue({ sort: vi.fn().mockResolvedValue(null) })
+    SubscriptionPlan.findOne.mockResolvedValue(null)
+
+    const tier = await getUserEffectiveTier({ _id: 'teacher-free', role: 'teacher' })
+
+    expect(tier).toMatchObject({
+      tier: 'free',
+      source: 'free',
+      maxClasses: 1,
+      maxSponsoredStudents: 5,
+    })
   })
   it('rejects adding by email before saving', async () => {
     const doc = cls()
@@ -97,7 +134,7 @@ describe('student slots across active classes', () => {
     await addStudent({ user: { _id: 'teacher' }, params: { id: 'class' }, body: { email: 'new@example.com' } }, res(), next)
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 403 }))
     expect(doc.save).not.toHaveBeenCalled()
-    expect(doc.students).toEqual([])
+    expect(rosterOf('class')).toEqual([])
   })
   it('preserves a pending request when approval fails', async () => {
     const doc = cls()
@@ -105,22 +142,21 @@ describe('student slots across active classes', () => {
     const next = vi.fn()
     await handleJoinRequest({ user: { _id: 'teacher' }, params: { id: 'class', studentId: 'new' }, body: { action: 'approve' } }, res(), next)
     expect(next).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 403 }))
-    expect(doc.pendingStudents).toEqual(['new'])
+    expect(rosterOf('class', 'pending')).toEqual(['new'])
     expect(doc.save).not.toHaveBeenCalled()
   })
   it('still allows rejecting a request at capacity', async () => {
     const doc = cls()
     Class.findById.mockResolvedValue(doc)
     await handleJoinRequest({ user: { _id: 'teacher' }, params: { id: 'class', studentId: 'new' }, body: { action: 'reject' } }, res(), vi.fn())
-    expect(doc.save).toHaveBeenCalled()
-    expect(doc.pendingStudents).toEqual([])
+    expect(rosterOf('class', 'pending')).toEqual([])
     expect(Class.distinct).not.toHaveBeenCalled()
   })
   it('does not sponsor pupil 31 in a legacy over-quota roster', async () => {
     Subscription.findOne.mockReturnValue({ sort: vi.fn().mockResolvedValue(null) })
     getTeacherStudentQuota.mockResolvedValue({ subscription: { maxSponsoredStudents: 30, tier: 'pro' }, limit: 30 })
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([{ teacher: { _id: 'teacher' } }]) })
-      .mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ students: [...roster, 'zzz'] }]) })
+      .mockReturnValueOnce(teacherClasses([...roster, 'zzz']))
     const tier = await getUserEffectiveTier({ _id: 'zzz', role: 'student' })
     expect(tier.source).toBe('free')
   })
@@ -128,7 +164,7 @@ describe('student slots across active classes', () => {
     Subscription.findOne.mockReturnValue({ sort: vi.fn().mockResolvedValue(null) })
     getTeacherStudentQuota.mockResolvedValue({ subscription: { maxSponsoredStudents: 2, tier: 'pro' }, limit: 2 })
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([{ _id: 'class-1', name: 'Class A', teacher: { _id: 'teacher', name: 'Teacher', accountStatus: 'active' } }]) })
-      .mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ students: ['student-b', 'student-c', 'student-a'] }]) })
+      .mockReturnValueOnce(teacherClasses(['student-b', 'student-c', 'student-a']))
 
     // 'student-a' has the lowest ObjectId-like value but enrolled last, so the
     // first two designated pupils keep their sponsorship.
@@ -136,7 +172,7 @@ describe('student slots across active classes', () => {
     expect(lastStudent.source).toBe('free')
 
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([{ _id: 'class-1', name: 'Class A', teacher: { _id: 'teacher', name: 'Teacher', accountStatus: 'active' } }]) })
-      .mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ students: ['student-b', 'student-c', 'student-a'] }]) })
+      .mockReturnValueOnce(teacherClasses(['student-b', 'student-c', 'student-a']))
     const firstStudent = await getUserEffectiveTier({ _id: 'student-b', role: 'student' })
     expect(firstStudent.source).toBe('teacher_sponsored')
   })
@@ -145,7 +181,7 @@ describe('student slots across active classes', () => {
     getTeacherStudentQuota.mockResolvedValue({ subscription: { plan: 'teacher-plan', tier: 'pro' }, limit: 30 })
     SubscriptionPlan.findOne.mockResolvedValue({ maxSponsoredStudents: 100, dailyAiEssayLimit: 9999, targetRole: 'teacher' })
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([{ _id: 'class-1', name: 'Class A', teacher: { _id: 'teacher', name: 'Teacher', accountStatus: 'active' } }]) })
-      .mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ students: [...roster.slice(0, 29), 'zzz'] }]) })
+      .mockReturnValueOnce(teacherClasses([...roster.slice(0, 29), 'zzz']))
     const tier = await getUserEffectiveTier({ _id: 'zzz', role: 'student' })
     expect(SubscriptionPlan.findOne).toHaveBeenCalledWith({ _id: 'teacher-plan', targetRole: 'teacher' })
     expect(tier.source).toBe('teacher_sponsored')
@@ -156,7 +192,7 @@ describe('student slots across active classes', () => {
       .mockResolvedValueOnce({ name: 'Teacher Pro', dailyAiEssayLimit: 9999, maxClasses: 7, features: ['sponsored-plan'] })
     getTeacherStudentQuota.mockResolvedValue({ subscription: { plan: 'teacher-plan', tier: 'pro', endDate: new Date() }, limit: 30 })
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([{ _id: 'class-1', name: 'Class A', createdAt: new Date(1), teacher: { _id: 'teacher-1', name: 'Teacher', accountStatus: 'active' } }]) })
-      .mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ _id: 'class-1', createdAt: new Date(1), students: ['student-1'] }]) })
+      .mockReturnValueOnce(teacherClasses(['student-1']))
     const tier = await getUserEffectiveTier({ _id: 'student-1', role: 'student' })
     expect(tier).toMatchObject({ tier: 'pro', source: 'teacher_sponsored', dailyAiEssayLimit: 9999, maxClasses: 7, features: [] })
   })
@@ -166,7 +202,7 @@ describe('student slots across active classes', () => {
     SubscriptionPlan.findOne.mockResolvedValue({ name: 'Pro Plan', dailyAiEssayLimit: 9999, features: ['plan-feature'] })
     getTeacherStudentQuota.mockResolvedValue({ subscription: { plan: 'teacher-plan', tier: 'pro', endDate: sharedExpiry }, limit: 30 })
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([{ _id: 'class-1', name: 'Class A', createdAt: new Date(1), teacher: { _id: 'teacher-1', name: 'Teacher', accountStatus: 'active' } }]) })
-      .mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ _id: 'class-1', createdAt: new Date(1), students: ['student-1'] }]) })
+      .mockReturnValueOnce(teacherClasses(['student-1']))
     const tier = await getUserEffectiveTier({ _id: 'student-1', role: 'student' })
     expect(tier.source).toBe('teacher_sponsored')
     expect(tier.features).toEqual([])
@@ -182,8 +218,8 @@ describe('student slots across active classes', () => {
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([
       { _id: 'class-a', name: 'A', createdAt: new Date(1), teacher: { _id: 'teacher-a', name: 'A', accountStatus: 'active' } },
       { _id: 'class-b', name: 'B', createdAt: new Date(2), teacher: { _id: 'teacher-b', name: 'B', accountStatus: 'active' } },
-    ]) }).mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ students: ['student-1'] }]) })
-      .mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ students: ['student-1'] }]) })
+    ]) }).mockReturnValueOnce(teacherClasses(['student-1']))
+      .mockReturnValueOnce(teacherClasses(['student-1']))
 
     const tier = await getUserEffectiveTier({ _id: 'student-1', role: 'student' })
 
@@ -201,7 +237,7 @@ describe('student slots across active classes', () => {
     getTeacherStudentQuota.mockResolvedValue({ subscription: { plan: 'teacher-plan', tier: 'pro', endDate: earlyExpiry }, limit: 30 })
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([
       { _id: 'class-1', name: 'A', createdAt: new Date(1), teacher: { _id: 'teacher-1', name: 'T', accountStatus: 'active' } },
-    ]) }).mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ _id: 'class-1', createdAt: new Date(1), students: ['student-1'] }]) })
+    ]) }).mockReturnValueOnce(teacherClasses(['student-1']))
 
     const tier = await getUserEffectiveTier({ _id: 'student-1', role: 'student' })
     expect(tier.source).toBe('personal_subscription')
@@ -216,7 +252,7 @@ describe('student slots across active classes', () => {
     Class.find.mockReturnValueOnce({ populate: vi.fn().mockResolvedValue([
       { _id: 'class-b', name: 'B', createdAt: new Date(2), teacher: { _id: 'teacher-b', name: 'B', accountStatus: 'active' } },
       { _id: 'class-a', name: 'A', createdAt: new Date(1), teacher: { _id: 'teacher-a', name: 'A', accountStatus: 'active' } },
-    ]) }).mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ students: ['student-1'] }]) }).mockReturnValueOnce({ sort: vi.fn().mockResolvedValue([{ students: ['student-1'] }]) })
+    ]) }).mockReturnValueOnce(teacherClasses(['student-1'])).mockReturnValueOnce(teacherClasses(['student-1']))
     const tier = await getUserEffectiveTier({ _id: 'student-1', role: 'student' })
     expect(tier.dailyAiEssayLimit).toBe(9999)
     expect(tier.sponsoredByTeacher._id).toBe('teacher-a')

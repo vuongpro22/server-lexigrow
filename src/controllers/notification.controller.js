@@ -7,6 +7,7 @@ import ErrorResponse from '../utils/ErrorResponse.js'
 import User from '../models/User.js'
 import sendEmail from '../utils/sendEmail.js'
 import Announcement from '../models/Announcement.js'
+import { getUserRoleCodes } from '../services/rbac.service.js'
 
 /**
  * @desc    Announcements live right now, for the popup every visitor sees
@@ -16,7 +17,8 @@ import Announcement from '../models/Announcement.js'
 export const getPublishedAnnouncements = asyncHandler(async (req, res) => {
   const now = new Date()
   // A guest has no role, so their audience is just "all".
-  const audiences = req.user?.role ? ['all', req.user.role] : ['all']
+  const userRoles = req.user ? await getUserRoleCodes(req.user) : []
+  const audiences = ['all', ...userRoles]
   const items = await Announcement.aggregate([
     {
       $match: {
@@ -232,11 +234,6 @@ export const respondParentRequest = asyncHandler(async (req, res) => {
       { parent: parent._id, student: req.user._id, status: 'active' },
       { $set: { status: 'revoked', revokedAt: new Date(), revokedBy: req.user._id } }
     )
-    await Promise.all([
-      User.updateOne({ _id: parent._id }, { $pull: { children: req.user._id } }),
-      User.updateOne({ _id: req.user._id }, { $pull: { parents: parent._id } }),
-    ])
-
     await syncParentLinkedRooms(parent._id, { revokedStudentId: req.user._id })
 
     notification.message = `You declined the linking request from parent ${parent.name} (${parent.email}).`

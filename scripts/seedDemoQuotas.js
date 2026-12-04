@@ -29,6 +29,7 @@ if (typeof DEMO_PASSWORD !== 'string' || DEMO_PASSWORD.length < 12 || DEMO_PASSW
 import connectDB from '../src/config/db.js'
 import User from '../src/models/User.js'
 import Class from '../src/models/Class.js'
+import { enroll, getActiveStudentIds, getTeacherActiveStudentIds, requestJoin, withdraw } from '../src/services/enrollment.service.js'
 import Subscription from '../src/models/Subscription.js'
 import SubscriptionPlan from '../src/models/SubscriptionPlan.js'
 import Essay from '../src/models/Essay.js'
@@ -84,8 +85,8 @@ async function seedDemoQuotas() {
     // =========================================================================
     console.log(`\n--- 2. Cấu hình tài khoản Teacher (${DEMO_TEACHER_EMAIL}) ---`)
     let teacher = await User.findOne({ email: DEMO_TEACHER_EMAIL })
-    if (teacher && (teacher.role !== 'teacher' || teacher.accountStatus !== 'active' || teacher.isVerified !== true)) {
-      throw new Error('Configured teacher demo account must already be an active, verified teacher')
+    if (teacher && (teacher.role !== 'teacher' || teacher.accountStatus !== 'active')) {
+      throw new Error('Configured teacher demo account must already be an active teacher')
     }
     if (!teacher) {
       teacher = await User.create({
@@ -94,7 +95,6 @@ async function seedDemoQuotas() {
         password: DEMO_PASSWORD,
         role: 'teacher',
         institution: 'THPT Chuyên Hà Nội - Amsterdam',
-        isVerified: true,
         accountStatus: 'active',
       })
       console.log(`Đã tạo tài khoản giáo viên: ${DEMO_TEACHER_EMAIL}`)
@@ -144,8 +144,8 @@ async function seedDemoQuotas() {
       const email = `${DEMO_STUDENT_PREFIX}${pad}@example.test`
 
       let student = await User.findOne({ email })
-      if (student && (student.role !== 'student' || student.accountStatus !== 'active' || student.isVerified !== true)) {
-        throw new Error(`Configured student test account must already be active and verified: ${email}`)
+      if (student && (student.role !== 'student' || student.accountStatus !== 'active')) {
+        throw new Error(`Configured student test account must already be active: ${email}`)
       }
       if (!student) {
         student = await User.create({
@@ -154,7 +154,6 @@ async function seedDemoQuotas() {
           password: DEMO_PASSWORD,
           role: 'student',
           englishLevel: 'B1',
-          isVerified: true,
           accountStatus: 'active',
         })
       }
@@ -165,8 +164,8 @@ async function seedDemoQuotas() {
 
     // Seed student 31 (outside class) to test adding student block
     let student31 = await User.findOne({ email: `${DEMO_STUDENT_PREFIX}31@example.test` })
-    if (student31 && (student31.role !== 'student' || student31.accountStatus !== 'active' || student31.isVerified !== true)) {
-      throw new Error('Configured student-31 test account must already be active and verified')
+    if (student31 && (student31.role !== 'student' || student31.accountStatus !== 'active')) {
+      throw new Error('Configured student-31 test account must already be active')
     }
     if (!student31) {
       student31 = await User.create({
@@ -175,7 +174,6 @@ async function seedDemoQuotas() {
         password: DEMO_PASSWORD,
         role: 'student',
         englishLevel: 'B2',
-        isVerified: true,
         accountStatus: 'active',
       })
       console.log(`Đã tạo học sinh 31: ${DEMO_STUDENT_PREFIX}31@example.test (dùng để demo thêm học sinh bị chặn)`)
@@ -195,23 +193,27 @@ async function seedDemoQuotas() {
         code: 'TEST-I30',
         description: 'Lớp luyện viết chuyên sâu mục tiêu IELTS 6.5+ với AI phân tích.',
         teacher: teacher._id,
-        students: studentIds,
-        pendingStudents: [student31._id],
         status: 'active',
       })
       console.log('Đã tạo lớp học mới với 30 học sinh và 1 yêu cầu chờ duyệt (student31)')
     } else {
       teacherClass.name = demoClassName
-      teacherClass.students = studentIds
-      teacherClass.pendingStudents = [student31._id]
       teacherClass.status = 'active'
       await teacherClass.save()
       console.log(`Đã cập nhật lớp "${teacherClass.name}": 30 học sinh enrolled, 1 pending (student31)`)
     }
 
+    // Roster lives in Enrollment: 30 active members, student31 pending, everyone else removed.
+    const keepIds = new Set(studentIds.map(String))
+    for (const staleId of await getActiveStudentIds(teacherClass._id)) {
+      if (!keepIds.has(String(staleId))) await withdraw(teacherClass._id, staleId)
+    }
+    for (const studentId of studentIds) await enroll(teacherClass._id, studentId, { approvedBy: teacher._id })
+    await requestJoin(teacherClass._id, student31._id)
+
     // Verify Teacher Quota
     const quotaCheck = await getTeacherStudentQuota(teacher._id)
-    const distinctStudents = await Class.distinct('students', { teacher: teacher._id, status: 'active' })
+    const distinctStudents = await getTeacherActiveStudentIds(teacher._id)
     console.log(`\n[KIỂM CHỨNG QUOTA GIÁO VIÊN]`)
     console.log(`- Giới hạn gói giáo viên: ${quotaCheck.limit} học sinh`)
     console.log(`- Số học sinh hiện có trong các lớp active: ${distinctStudents.length} học sinh`)
@@ -230,11 +232,8 @@ async function seedDemoQuotas() {
     console.log('\n--- 4. Cấu hình học sinh Free đã dùng 3/3 lần chấm AI hôm nay ---')
     const freeStudentEmail = DEMO_FREE_STUDENT_EMAIL
     let freeStudent = await User.findOne({ email: freeStudentEmail })
-    if (freeStudent && (freeStudent.role !== 'student' || freeStudent.accountStatus !== 'active' || freeStudent.isVerified !== true)) {
-      throw new Error('Configured Free demo account must already be an active, verified student')
-    }
-    if (freeStudent && (freeStudent.role !== 'student' || freeStudent.accountStatus !== 'active' || freeStudent.isVerified !== true)) {
-      throw new Error('Configured Free demo account must already be an active, verified student')
+    if (freeStudent && (freeStudent.role !== 'student' || freeStudent.accountStatus !== 'active')) {
+      throw new Error('Configured Free demo account must already be an active student')
     }
     if (!freeStudent) {
       freeStudent = await User.create({
@@ -243,7 +242,6 @@ async function seedDemoQuotas() {
         password: DEMO_PASSWORD,
         role: 'student',
         englishLevel: 'B1',
-        isVerified: true,
         accountStatus: 'active',
       })
       console.log(`Đã tạo tài khoản học sinh free: ${freeStudentEmail}`)
@@ -254,10 +252,8 @@ async function seedDemoQuotas() {
     // Ensure free student has no personal active subscription
     await Subscription.deleteMany({ user: freeStudent._id, planSlug: /^dev5-demo-/ })
     // Ensure free student is NOT in any active teacher class
-    await Class.updateMany(
-      { students: freeStudent._id, code: 'TEST-I30' },
-      { $pull: { students: freeStudent._id } }
-    )
+    const reservedClassIds = await Class.distinct('_id', { code: 'TEST-I30' })
+    await withdraw(reservedClassIds, freeStudent._id)
 
     // Clean existing essays today for this free student to ensure exact 3 essays
     const startOfToday = new Date()

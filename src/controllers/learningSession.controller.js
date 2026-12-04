@@ -1,4 +1,5 @@
 import mongoose from 'mongoose'
+import { isKnownStandaloneTopology, isStandaloneTransactionError } from '../utils/mongoTransaction.js'
 import LearningSession from '../models/LearningSession.js'
 import LearningSet from '../models/LearningSet.js'
 import PracticeAttempt from '../models/PracticeAttempt.js'
@@ -7,6 +8,7 @@ import Essay from '../models/Essay.js'
 import Vocabulary from '../models/Vocabulary.js'
 import Assignment from '../models/Assignment.js'
 import Class from '../models/Class.js'
+import { isEnrolled } from '../services/enrollment.service.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import {
   fail,
@@ -24,6 +26,8 @@ import { learningSetLibraryFilter, isLearningSetVisible } from '../middleware/en
 async function sessionSetIsAccessible(req, session) {
   // Assignment sessions are granted by class membership, not by tier.
   if (session.assignment) return true
+  // Adaptive sessions are built from the student's own vocabulary and have no learning set to gate.
+  if (session.mode === 'adaptive' && !session.learningSet) return true
   const set = await LearningSet.findOne({ _id: session.learningSet, status: 'published' }).lean()
   if (!set) return false
   return isLearningSetVisible(req, set)
@@ -101,10 +105,9 @@ export const startLearningSession = asyncHandler(async (req, res) => {
       fail('Assignment unavailable', 404)
     const cls = await Class.findOne({
       _id: assignment.classId,
-      students: req.user._id,
       status: 'active',
     })
-    if (!cls) fail('Assignment unavailable', 404)
+    if (!cls || !(await isEnrolled(cls._id, req.user._id))) fail('Assignment unavailable', 404)
     // Assignment chỉ hỗ trợ static mode (lấy từ learningSet cố định)
     if (mode === 'adaptive') fail('Assignment not supported in adaptive mode', 400)
   }
@@ -148,22 +151,19 @@ export const startLearningSession = asyncHandler(async (req, res) => {
       assignment: null,
     }
     let created
-    let useTransaction = true
-    try {
-      // Thử transaction trước (replica set)
-      created = await mongoose.connection.transaction(async (tx) => {
-        const [s] = await LearningSession.create([sessionData], { session: tx })
-        return s
-      })
-    } catch (txErr) {
-      // Nếu transaction không khả dụng (standalone MongoDB) → fallback no-tx
-      const isStandalone =
-        txErr?.message?.includes('Transaction numbers') ||
-        txErr?.message?.includes('replica set') ||
-        txErr?.code === 20 ||
-        txErr?.codeName === 'IllegalOperation'
-      if (!isStandalone) throw txErr
-      useTransaction = false
+    let useTransaction = !isKnownStandaloneTopology()
+    if (useTransaction) {
+      try {
+        // Thử transaction trước (replica set)
+        created = await mongoose.connection.transaction(async (tx) => {
+          const [s] = await LearningSession.create([sessionData], { session: tx })
+          return s
+        })
+      } catch (txErr) {
+        // Nếu transaction không khả dụng (standalone MongoDB) → fallback no-tx
+        if (!isStandaloneTransactionError(txErr)) throw txErr
+        useTransaction = false
+      }
     }
 
     // Nếu transaction fail (standalone) → tạo trực tiếp
@@ -221,7 +221,7 @@ export const startLearningSession = asyncHandler(async (req, res) => {
       wordId: set._id + ':' + i,
     })) : selectTopicRound(set, await getTopicRoundSessions(req.user._id)).targetWords
   let created
-  let useTransaction = true
+  let useTransaction = !isKnownStandaloneTopology()
   const sessionData = {
     student: req.user._id,
     mode: 'static',
@@ -235,62 +235,61 @@ export const startLearningSession = asyncHandler(async (req, res) => {
     assignment: assignment?._id || null,
   }
 
-  try {
-    created = await mongoose.connection.transaction(async (tx) => {
-      const [session] = await LearningSession.create([sessionData], { session: tx })
-      for (const w of targets)
-        await Vocabulary.updateOne(
-          { student: req.user._id, word: w.word },
-          {
-            $setOnInsert: {
-              student: req.user._id,
-              word: w.word,
-              theme: set.category,
-              definition: w.definitionVi,
-              partOfSpeech: w.partOfSpeech,
-              ipa: w.phonetic,
-              exampleSentence: w.exampleSentences?.[0] || '',
-              masteryLevel: 'new',
-              reviewCount: 0,
+  if (useTransaction) {
+    try {
+      created = await mongoose.connection.transaction(async (tx) => {
+        const [session] = await LearningSession.create([sessionData], { session: tx })
+        for (const w of targets)
+          await Vocabulary.updateOne(
+            { student: req.user._id, word: w.word },
+            {
+              $setOnInsert: {
+                student: req.user._id,
+                word: w.word,
+                theme: set.category,
+                definition: w.definitionVi,
+                partOfSpeech: w.partOfSpeech,
+                ipa: w.phonetic,
+                exampleSentence: w.exampleSentences?.[0] || '',
+                masteryLevel: 'new',
+                reviewCount: 0,
+              },
             },
-          },
-          { upsert: true, session: tx },
-        )
-      return session
-    })
-  } catch (txErr) {
-    const isStandalone =
-      txErr?.message?.includes('Transaction numbers') ||
-      txErr?.message?.includes('replica set') ||
-      txErr?.message?.includes('does not support retryable writes') ||
-      txErr?.code === 20 ||
-      txErr?.codeName === 'IllegalOperation'
-    if (!isStandalone) {
-      if (txErr.code === 11000 || txErr.name === 'VersionError') {
-        const existing = await LearningSession.findOne({
-          student: req.user._id,
-          status: 'in_progress',
-        })
-        if (existing) {
-          const existingAssign = existing.assignment ? String(existing.assignment) : null
-          if (existingAssign === requestedAssignmentId) {
-            return res.json({
-              success: true,
-              data: publicLearning(existing),
-              message: 'Continue your current learning session',
-            })
+            { upsert: true, session: tx },
+          )
+        return session
+      })
+    } catch (txErr) {
+      if (!isStandaloneTransactionError(txErr)) {
+        if (txErr.code === 11000 || txErr.name === 'VersionError') {
+          const existing = await LearningSession.findOne({
+            student: req.user._id,
+            status: 'in_progress',
+          })
+          if (existing) {
+            const existingAssign = existing.assignment ? String(existing.assignment) : null
+            if (existingAssign === requestedAssignmentId) {
+              return res.json({
+                success: true,
+                data: publicLearning(existing),
+                message: 'Continue your current learning session',
+              })
+            }
           }
         }
+        throw txErr
       }
-      throw txErr
+      useTransaction = false
     }
-    useTransaction = false
   }
 
   if (!useTransaction || !created) {
-    try {
-      const [session] = await LearningSession.create([sessionData])
-      for (const w of targets)
+    // Upsert idempotent Vocabulary rows BEFORE inserting the in_progress
+    // LearningSession so a Vocabulary write failure on standalone MongoDB can
+    // never leave behind an orphaned in_progress session (nor rely on a
+    // best-effort compensating delete that could itself fail).
+    for (const w of targets) {
+      try {
         await Vocabulary.updateOne(
           { student: req.user._id, word: w.word },
           {
@@ -308,6 +307,13 @@ export const startLearningSession = asyncHandler(async (req, res) => {
           },
           { upsert: true },
         )
+      } catch (vocabErr) {
+        // Concurrent upsert for the same (student, word) means the word already exists.
+        if (vocabErr?.code !== 11000) throw vocabErr
+      }
+    }
+    try {
+      const [session] = await LearningSession.create([sessionData])
       created = session
     } catch (err) {
       if (err.code !== 11000 && err.name !== 'VersionError') throw err

@@ -4,8 +4,10 @@ import User from '../src/models/User.js'
 import Subscription from '../src/models/Subscription.js'
 import SubscriptionPlan from '../src/models/SubscriptionPlan.js'
 import TeacherQuotaLock from '../src/models/TeacherQuotaLock.js'
+import { fakeEnrollmentModel, resetEnrollments, rosterOf, seedEnrollments } from './helpers/fakeEnrollment.js'
 import { createClass, addStudent, updateClassByAdmin, restoreClassByAdmin } from '../src/controllers/class.controller.js'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Class.js', () => ({ default: {
   countDocuments: vi.fn(), findOne: vi.fn(), create: vi.fn(), findById: vi.fn(), distinct: vi.fn(),
 } }))
@@ -26,15 +28,11 @@ let failNextSave = false
 function makeClassDocument(row) {
   return {
     ...row,
-    students: [...row.students],
-    pendingStudents: [...row.pendingStudents],
     async save() {
       if (failNextSave) {
         failNextSave = false
         throw new Error('simulated class write failure')
       }
-      row.students = [...this.students]
-      row.pendingStudents = [...this.pendingStudents]
       row.status = this.status
       row.teacher = this.teacher
       return this
@@ -83,6 +81,7 @@ describe('serialized teacher quota writes', () => {
     classRows.clear()
     nextClassId = 0
     failNextSave = false
+    resetEnrollments()
     installLockStore()
     Subscription.findOne.mockReturnValue({ sort: vi.fn().mockResolvedValue({ maxSponsoredStudents: 1, plan: 'paid' }) })
     SubscriptionPlan.findOne.mockResolvedValue({ maxClasses: 1 })
@@ -94,7 +93,7 @@ describe('serialized teacher quota writes', () => {
       return row.status === status
     }).length)
     Class.create.mockImplementation(async values => {
-      const row = { ...values, _id: 'new-class-' + (++nextClassId), status: 'active', students: [], pendingStudents: [] }
+      const row = { ...values, _id: 'new-class-' + (++nextClassId), status: 'active' }
       classRows.set(String(row._id), row)
       return row
     })
@@ -102,11 +101,9 @@ describe('serialized teacher quota writes', () => {
       const row = classRows.get(String(id))
       return row ? makeClassDocument(row) : null
     })
-    Class.distinct.mockImplementation(async (_field, { teacher, status }) => {
-      return [...new Set([...classRows.values()]
-        .filter(row => String(row.teacher) === String(teacher) && row.status === status)
-        .flatMap(row => row.students.map(String)))]
-    })
+    Class.distinct.mockImplementation(async (_field, { teacher, status }) => [...classRows.values()]
+      .filter(row => String(row.teacher) === String(teacher) && row.status === status)
+      .map(row => row._id))
     User.findOne.mockImplementation(async query => query.email
       ? ({ _id: query.email, email: query.email, name: 'Student' })
       : ({ _id: query._id, role: 'teacher', accountStatus: 'active' }))
@@ -126,8 +123,8 @@ describe('serialized teacher quota writes', () => {
   })
 
   it('counts distinct active students across classes during concurrent enrollments', async () => {
-    classRows.set('one', { _id: 'one', teacher: 'teacher', status: 'active', students: [], pendingStudents: [] })
-    classRows.set('two', { _id: 'two', teacher: 'teacher', status: 'active', students: [], pendingStudents: [] })
+    classRows.set('one', { _id: 'one', teacher: 'teacher', status: 'active' })
+    classRows.set('two', { _id: 'two', teacher: 'teacher', status: 'active' })
     const enroll = (classId, email) => {
       const next = vi.fn()
       const res = response()
@@ -137,11 +134,12 @@ describe('serialized teacher quota writes', () => {
     const outcomes = await Promise.all([enroll('one', 'first'), enroll('two', 'second')])
     expect(outcomes.filter(({ res }) => res.status.mock.calls.some(([status]) => status === 200))).toHaveLength(1)
     expect(outcomes.filter(({ next }) => next.mock.calls.some(([error]) => error?.statusCode === 403))).toHaveLength(1)
-    expect([...classRows.values()].flatMap(row => row.students)).toHaveLength(1)
+    expect([...rosterOf('one'), ...rosterOf('two')]).toHaveLength(1)
   })
 
   it('restores archived rosters only after both caps are available', async () => {
-    classRows.set('archived', { _id: 'archived', teacher: 'teacher', status: 'archived', students: ['student'], pendingStudents: [] })
+    classRows.set('archived', { _id: 'archived', teacher: 'teacher', status: 'archived' })
+    seedEnrollments('archived', ['student'])
     const next = vi.fn()
     const res = response()
     const req = { user: { _id: 'admin' }, params: { id: 'archived' }, body: {} }
@@ -154,8 +152,8 @@ describe('serialized teacher quota writes', () => {
   })
 
   it('serializes concurrent active-class reassignments at the target teacher cap', async () => {
-    classRows.set('a', { _id: 'a', teacher: 'old-a', status: 'active', students: [], pendingStudents: [] })
-    classRows.set('b', { _id: 'b', teacher: 'old-b', status: 'active', students: [], pendingStudents: [] })
+    classRows.set('a', { _id: 'a', teacher: 'old-a', status: 'active' })
+    classRows.set('b', { _id: 'b', teacher: 'old-b', status: 'active' })
     const reassign = id => {
       const next = vi.fn()
       const res = response()
@@ -170,22 +168,21 @@ describe('serialized teacher quota writes', () => {
   })
 
   it('releases the quota lock and re-counts persisted rosters after a failed write', async () => {
-    classRows.set('one', { _id: 'one', teacher: 'teacher', status: 'active', students: [], pendingStudents: [] })
-    failNextSave = true
+    classRows.set('one', { _id: 'one', teacher: 'teacher', status: 'active' })
+    const write = vi.spyOn(fakeEnrollmentModel, 'updateOne').mockRejectedValueOnce(new Error('simulated class write failure'))
     const failed = await waitForNext((res, next) => addStudent(request('teacher', { classId: 'one', email: 'failed' }), res, next))
     expect(failed.next).toHaveBeenCalledWith(expect.objectContaining({ message: 'simulated class write failure' }))
 
     const succeeded = await waitForNext((res, next) => addStudent(request('teacher', { classId: 'one', email: 'retry' }), res, next))
     expect(succeeded.next).not.toHaveBeenCalled()
-    expect(classRows.get('one').students).toEqual(['retry'])
+    expect(rosterOf('one')).toEqual(['retry'])
+    write.mockRestore()
   })
 
   it('names the target teacher when they have no active plan', async () => {
-    classRows.set('a', { _id: 'a', teacher: 'old-a', status: 'active', students: [], pendingStudents: [] })
+    classRows.set('a', { _id: 'a', teacher: 'old-a', status: 'active' })
     Subscription.findOne.mockReturnValue({ sort: vi.fn().mockResolvedValue(null) })
-    User.findOne.mockImplementation(async query => query.role
-      ? { _id: query._id, role: 'teacher', accountStatus: 'active', name: 'No Plan Teacher' }
-      : { _id: query._id, role: 'teacher', accountStatus: 'active' })
+    User.findOne.mockImplementation(async query => ({ _id: query._id, role: 'teacher', accountStatus: 'active', name: 'No Plan Teacher' }))
 
     const { next } = await waitForNext((res, n) => updateClassByAdmin(
       { user: { _id: 'admin' }, params: { id: 'a' }, body: { teacherId: 'target' } }, res, n,
@@ -200,10 +197,10 @@ describe('serialized teacher quota writes', () => {
   })
 
   it('names the target teacher when their plan is out of slots', async () => {
-    classRows.set('a', { _id: 'a', teacher: 'old-a', status: 'active', students: [], pendingStudents: [] })
+    classRows.set('a', { _id: 'a', teacher: 'old-a', status: 'active' })
     // Subscription is present but the plan allows one class and the target
     // already owns one, so only the class cap can refuse this save.
-    classRows.set('b', { _id: 'b', teacher: 'target', status: 'active', students: [], pendingStudents: [] })
+    classRows.set('b', { _id: 'b', teacher: 'target', status: 'active' })
     User.findOne.mockImplementation(async query => ({ _id: query._id, role: 'teacher', accountStatus: 'active', name: 'Full Teacher' }))
 
     const { next } = await waitForNext((res, n) => updateClassByAdmin(

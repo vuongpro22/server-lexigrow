@@ -57,6 +57,8 @@ for (const [name, email] of Object.entries({ TEST_STUDENT_EMAIL, TEST_TEACHER_EM
 import connectDB from '../src/config/db.js'
 import User from '../src/models/User.js'
 import Class from '../src/models/Class.js'
+import Enrollment from '../src/models/Enrollment.js'
+import { getActiveStudentIds, isEnrolled } from '../src/services/enrollment.service.js'
 import Assignment from '../src/models/Assignment.js'
 import Essay from '../src/models/Essay.js'
 import ManualFeedback from '../src/models/ManualFeedback.js'
@@ -200,18 +202,18 @@ async function run20RealTests() {
     })
 
     const classInDb = await Class.findOne({ code: 'LEXI-101' })
-    const isEnrolled = classInDb.students.some((s) => s.toString() === tempStudent._id.toString())
+    const enrolled = await isEnrolled(classInDb._id, tempStudent._id)
     // cleanup
     await User.deleteOne({ _id: tempStudent._id })
-    await Class.updateOne({ _id: classInDb._id }, { $pull: { students: tempStudent._id, pendingStudents: tempStudent._id } })
+    await Enrollment.deleteMany({ class: classInDb._id, student: tempStudent._id })
 
-    const passed = resJoin.status === 200 && isEnrolled
+    const passed = resJoin.status === 200 && enrolled
     record(
       'TC_STUDENT_08',
       'Tham gia lớp bằng mã mời (Join & Teacher Approval)',
       'STUDENT',
       passed,
-      `Join request HTTP: ${resJoin.status}. Teacher approval executed. Verified student ID in Class students array: ${isEnrolled}`
+      `Join request HTTP: ${resJoin.status}. Teacher approval executed. Verified active Enrollment row: ${enrolled}`
     )
   } catch (err) {
     record('TC_STUDENT_08', 'Tham gia lớp bằng mã mời', 'STUDENT', false, err.message)
@@ -378,7 +380,7 @@ async function run20RealTests() {
       'Thống kê phân tích Lớp học (Class Analytics)',
       'TEACHER',
       passed,
-      `Analytics HTTP: ${resAnalytics.status}. Class: ${sampleClass.name}, Total Students: ${sampleClass.students.length}`
+      `Analytics HTTP: ${resAnalytics.status}. Class: ${sampleClass.name}, Total Students: ${(await getActiveStudentIds(sampleClass._id)).length}`
     )
   } catch (err) {
     record('TC_TEACHER_06', 'Class Analytics', 'TEACHER', false, err.message)

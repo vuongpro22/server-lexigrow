@@ -2,6 +2,8 @@ import ManualFeedback from '../models/ManualFeedback.js'
 import Essay from '../models/Essay.js'
 import AIAnalysis from '../models/AIAnalysis.js'
 import Class from '../models/Class.js'
+import { getRosterMap, isEnrolled } from '../services/enrollment.service.js'
+import { userHasRole } from '../services/rbac.service.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import {
@@ -34,10 +36,9 @@ async function assertCanGradeEssay(user, essay) {
   const cls = await Class.findOne({
     _id: classId,
     teacher: user._id,
-    students: essay.student,
   }).select('status').lean()
 
-  if (!cls) {
+  if (!cls || !(await isEnrolled(classId, essay.student))) {
     throw new ErrorResponse('Not authorized to grade this essay', 403)
   }
 
@@ -148,10 +149,11 @@ export const getPendingEssays = asyncHandler(async (req, res) => {
     teacher: req.user._id,
     status: { $in: ['active', 'archived'] },
   })
-    .select('_id students')
+    .select('_id')
     .lean()
   const classIds = classes.map(cls => cls._id)
-  const studentIds = [...new Set(classes.flatMap(c => (c.students || []).map(s => s.toString())))]
+  const rosters = await getRosterMap(classIds)
+  const studentIds = [...new Set([...rosters.values()].flat().map(s => s.toString()))]
 
   if (classIds.length === 0 || studentIds.length === 0) {
     return res.status(200).json({ success: true, count: 0, data: [] })
@@ -293,9 +295,10 @@ export const getFeedbackByEssay = asyncHandler(async (req, res) => {
   // other reader must only see feedback the teacher has explicitly submitted,
   // otherwise draft scores/notes leak before they are final.
   const filter = { essay: essay._id }
-  if (req.user.role === 'teacher') {
+  const isOwnEssay = String(essay.student?._id ?? essay.student) === String(req.user._id)
+  if (req.user.role === 'teacher' || (!isOwnEssay && await userHasRole(req.user, 'teacher'))) {
     filter.teacher = req.user._id
-  } else if (req.user.role !== 'admin') {
+  } else if (!(await userHasRole(req.user, 'admin'))) {
     filter.status = 'submitted'
   }
 

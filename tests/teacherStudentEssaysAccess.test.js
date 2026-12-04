@@ -3,8 +3,10 @@ import Class from '../src/models/Class.js'
 import Assignment from '../src/models/Assignment.js'
 import Essay from '../src/models/Essay.js'
 import { getStudentEssays } from '../src/controllers/teacher.controller.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 
 vi.mock('../src/models/Class.js', () => ({ default: { find: vi.fn() } }))
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Assignment.js', () => ({ default: { distinct: vi.fn() } }))
 vi.mock('../src/models/Essay.js', () => ({ default: { find: vi.fn(), countDocuments: vi.fn() } }))
 
@@ -35,17 +37,19 @@ function classesQuery(classes) {
 describe('TEACH-03 teacher student essay access', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetEnrollments()
   })
 
   it('denies a teacher who has no class containing the student', async () => {
     Class.find.mockReturnValue(classesQuery([]))
+    seedEnrollments('otherTeacherClass', ['student1'])
     const next = vi.fn()
 
     await getStudentEssays(request(), response(), next)
 
     expect(Class.find).toHaveBeenCalledWith({
       teacher: 'teacher1',
-      students: 'student1',
+      _id: { $in: ['otherTeacherClass'] },
       status: { $in: ['active', 'archived'] },
     })
     expect(Essay.find).not.toHaveBeenCalled()

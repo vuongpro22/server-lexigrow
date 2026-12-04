@@ -3,6 +3,7 @@ import mongoose from 'mongoose'
 import { MongoMemoryServer } from 'mongodb-memory-server'
 import User from '../src/models/User.js'
 import Class from '../src/models/Class.js'
+import Enrollment from '../src/models/Enrollment.js'
 import Assignment from '../src/models/Assignment.js'
 import Essay from '../src/models/Essay.js'
 import ManualFeedback from '../src/models/ManualFeedback.js'
@@ -74,10 +75,13 @@ beforeEach(async () => {
   ])
 
   ;[classOld, classNew, classExtra] = await Class.create([
-    { name: 'Old archived class', teacher: teacherOld._id, students: [student._id], status: 'archived' },
-    { name: 'New class', teacher: teacherNew._id, students: [student._id], status: 'active' },
-    { name: 'Extra class', teacher: teacherOld._id, students: [student._id], status: 'active' },
+    { name: 'Old archived class', teacher: teacherOld._id, status: 'archived' },
+    { name: 'New class', teacher: teacherNew._id, status: 'active' },
+    { name: 'Extra class', teacher: teacherOld._id, status: 'active' },
   ])
+  await Enrollment.create([classOld, classNew, classExtra].map(cls => (
+    { class: cls._id, student: student._id, status: 'active', joinedAt: new Date() }
+  )))
 
   ;[assignmentOld, assignmentNew] = await Assignment.create([
     { title: 'Old assignment', dueDate: new Date('2026-01-01'), classId: classOld._id, teacher: teacherOld._id },
@@ -145,9 +149,9 @@ describe('TEACH-03 integration with real MongoDB', () => {
   })
 
   it('denies access after the student leaves every class of the old teacher', async () => {
-    await Class.updateMany(
-      { teacher: teacherOld._id },
-      { $pull: { students: student._id } },
+    await Enrollment.updateMany(
+      { class: { $in: [classOld._id, classExtra._id] }, student: student._id },
+      { $set: { status: 'removed', removedAt: new Date() } },
     )
 
     const { next } = await invoke(getStudentEssays, request(teacherOld._id))

@@ -8,9 +8,10 @@ import {
   getTeacherSponsorshipStatus,
   getMyTransactions,
   getMyPaymentStatus,
+  syncMyPaymentStatus,
 } from '../controllers/payment.controller.js'
-import { protect, authorize } from '../middleware/auth.middleware.js'
-import { payosWebhookLimiter } from '../middleware/rateLimit.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
+import { payosWebhookLimiter, paymentStatusSyncLimiter, createPaymentLinkLimiter } from '../middleware/rateLimit.middleware.js'
 
 const router = Router()
 
@@ -21,10 +22,11 @@ router.post('/payos-webhook', payosWebhookLimiter, payosWebhook)
 // Protected routes
 router.use(protect)
 router.get('/my-subscription', getMySubscription)
-router.get('/children/:studentId/subscription', authorize('parent'), getChildSubscription)
+router.get('/children/:studentId/subscription', requirePermission('child:monitor'), getChildSubscription)
 router.get('/my-transactions', getMyTransactions)
 router.get('/my-transactions/:orderCode', getMyPaymentStatus)
-router.post('/create-payment-link', createPayment)
-router.get('/teacher-sponsorship', authorize('teacher'), getTeacherSponsorshipStatus)
+router.post('/my-transactions/:orderCode/sync', paymentStatusSyncLimiter, syncMyPaymentStatus)
+router.post('/create-payment-link', createPaymentLinkLimiter, createPayment)
+router.get('/teacher-sponsorship', requirePermission('sponsorship:read'), getTeacherSponsorshipStatus)
 
 export default router

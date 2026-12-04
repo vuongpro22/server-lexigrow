@@ -254,5 +254,92 @@ describe('LEARN-04: Weekly Goals "New Words" calculation (countLearnedWords)', (
     expect(complexityGoal.current).toBe(8)
     expect(saveMock).toHaveBeenCalled()
   })
+
+  it('UTCID08: getCurrentGoals recovers cleanly from concurrent first-visit E11000 race on create', async () => {
+    const saveMock = vi.fn().mockResolvedValue(true)
+    const createdBySibling = {
+      _id: 'goal_race_1',
+      student: studentId,
+      weekStart,
+      weekEnd,
+      goals: [
+        { label: 'New Words', target: 20, current: 0, toObject: () => ({ label: 'New Words', target: 20, current: 0 }) },
+      ],
+      save: saveMock,
+    }
+    WeeklyGoal.findOne
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(createdBySibling)
+    WeeklyGoal.create.mockRejectedValueOnce(Object.assign(new Error('Duplicate key'), { code: 11000 }))
+    Vocabulary.find.mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([]),
+      }),
+    })
+    WordUsageEvidence.distinct.mockResolvedValue([])
+    Essay.find.mockResolvedValue([])
+
+    const { req, res, next } = createMockContext({
+      user: { _id: studentId, role: 'student' },
+    })
+
+    await getCurrentGoals(req, res, next)
+
+    expect(next).not.toHaveBeenCalled()
+    expect(res.status).toHaveBeenCalledWith(200)
+    expect(res.data.success).toBe(true)
+    expect(res.data.data._id).toBe('goal_race_1')
+    expect(WeeklyGoal.findOne).toHaveBeenCalledTimes(2)
+  })
+
+  it('UTCID09: getCurrentGoals recovers cleanly from concurrent VersionError on save and applies fresh progress', async () => {
+    const latestSaveMock = vi.fn().mockResolvedValue(true)
+    const latestGoal = {
+      _id: 'goal_race_2',
+      student: studentId,
+      weekStart,
+      weekEnd,
+      goals: [
+        { label: 'New Words', target: 20, current: 0, toObject: () => ({ label: 'New Words', target: 20, current: 0 }) },
+        { label: 'Essays Written', target: 3, current: 0, toObject: () => ({ label: 'Essays Written', target: 3, current: 0 }) },
+      ],
+      save: latestSaveMock,
+    }
+    const staleGoal = {
+      _id: 'goal_race_2',
+      student: studentId,
+      weekStart,
+      weekEnd,
+      goals: [
+        { label: 'New Words', target: 20, current: 0, toObject: () => ({ label: 'New Words', target: 20, current: 0 }) },
+        { label: 'Essays Written', target: 3, current: 0, toObject: () => ({ label: 'Essays Written', target: 3, current: 0 }) },
+      ],
+      save: vi.fn().mockRejectedValueOnce(Object.assign(new Error('Version mismatch'), { name: 'VersionError' })),
+    }
+    WeeklyGoal.findOne
+      .mockResolvedValueOnce(staleGoal)
+      .mockResolvedValueOnce(latestGoal)
+    Vocabulary.find.mockReturnValue({
+      select: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue([{ word: 'resilient', reviewCount: 1 }]),
+      }),
+    })
+    WordUsageEvidence.distinct.mockResolvedValue([])
+    Essay.find.mockResolvedValue([{ _id: 'e1', wordCount: 250 }])
+
+    const { req, res, next } = createMockContext({
+      user: { _id: studentId, role: 'student' },
+    })
+
+    await getCurrentGoals(req, res, next)
+
+    expect(next).not.toHaveBeenCalled()
+    expect(res.status).toHaveBeenCalledWith(200)
+    expect(res.data.success).toBe(true)
+    expect(res.data.data).toBe(latestGoal)
+    expect(latestGoal.goals.find((g) => g.label === 'New Words').current).toBe(1)
+    expect(latestGoal.goals.find((g) => g.label === 'Essays Written').current).toBe(1)
+    expect(latestSaveMock).toHaveBeenCalledTimes(1)
+  })
 })
 

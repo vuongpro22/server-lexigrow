@@ -50,6 +50,13 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
   authorize: (...roles) => (req, res, next) => (
     roles.includes(req.user.role) ? next() : res.status(403).json({ success: false })
   ),
+  // Same decision as the real middleware for a primary role: the catalog.
+  requirePermission: (...codes) => async (req, res, next) => {
+    const { catalogPermissionsFor } = await import('../src/config/rbac.js')
+    return codes.some(code => catalogPermissionsFor(req.user.role).includes(code))
+      ? next()
+      : res.status(403).json({ success: false })
+  },
 }))
 
 const { default: classRoutes } = await import('../src/routes/class.routes.js')

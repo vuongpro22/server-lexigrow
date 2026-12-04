@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import mongoose from 'mongoose'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import { gamePlayRateLimiter, gameSubmitRateLimiter, gameAIRecommendationLimiter } from '../middleware/gameRateLimit.middleware.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
@@ -24,7 +24,7 @@ function questMeta(source, sourceReason = '') {
 }
 
 const router = Router()
-router.use(protect, authorize('student'))
+router.use(protect, requirePermission('vocab:practice'))
 router.use(gamePlayRateLimiter)
 
 router.get(

@@ -29,6 +29,7 @@ import PracticeAttempt from '../src/models/PracticeAttempt.js'
 import EssayRevision from '../src/models/EssayRevision.js'
 import WordUsageEvidence from '../src/models/WordUsageEvidence.js'
 import Class from '../src/models/Class.js'
+import Enrollment from '../src/models/Enrollment.js'
 import Essay from '../src/models/Essay.js'
 import Assignment from '../src/models/Assignment.js'
 import Subscription from '../src/models/Subscription.js'
@@ -266,6 +267,24 @@ describe('Learning API with real Mongo transactions and JWT', () => {
     )
     expect(JSON.stringify(results[0].body)).not.toContain('correctAnswer')
   })
+  it('keeps an adaptive session (no learning set) reachable for current and step updates', async () => {
+    const adaptive = await LearningSession.create({
+      student: student.id,
+      mode: 'adaptive',
+      adaptiveReason: 'regression',
+      learningSet: null,
+      learningSetSlug: null,
+      theme: 'Adaptive',
+      level: 'B1',
+      setVersion: new Date(),
+      targetWords: [{ word: 'alpha', wordId: 'alpha', theme: 'General' }],
+    })
+    const current = await auth(request(app).get('/api/sessions/current')).expect(200)
+    expect(current.body.data?._id).toBe(String(adaptive._id))
+    await auth(request(app).put('/api/sessions/' + adaptive.id + '/step'))
+      .send({ currentStep: 'practice' })
+      .expect(200)
+  })
   it('rejects other students and skipped steps', async () => {
     const r = await start()
     const id = r.body.data._id
@@ -492,8 +511,8 @@ describe('Learning API with real Mongo transactions and JWT', () => {
     const cls = await Class.create({
       name: 'Class',
       teacher: teacher.id,
-      students: [student.id],
     })
+    await Enrollment.create({ class: cls._id, student: student.id, status: 'active', joinedAt: new Date() })
     await auth(
       request(app).get('/api/teacher/classes/' + cls.id + '/lexical-errors'),
     ).expect(403)
@@ -740,8 +759,8 @@ describe('Learning API with real Mongo transactions and JWT', () => {
     const cls = await Class.create({
       name: 'Class',
       teacher: teacher.id,
-      students: [student.id],
     })
+    await Enrollment.create({ class: cls._id, student: student.id, status: 'active', joinedAt: new Date() })
     const a = await auth(request(app).post('/api/assignments'), teacherToken)
       .send({
         title: 'Practice',
@@ -764,8 +783,8 @@ describe('Learning API with real Mongo transactions and JWT', () => {
     const cls = await Class.create({
       name: 'Class ST04',
       teacher: teacher.id,
-      students: [student.id],
     })
+    await Enrollment.create({ class: cls._id, student: student.id, status: 'active', joinedAt: new Date() })
     const a = await auth(request(app).post('/api/assignments'), teacherToken)
       .send({
         title: 'Assignment ST-04',
@@ -797,8 +816,8 @@ describe('Learning API with real Mongo transactions and JWT', () => {
     const cls = await Class.create({
       name: 'Class',
       teacher: teacher.id,
-      students: [student.id],
     })
+    await Enrollment.create({ class: cls._id, student: student.id, status: 'active', joinedAt: new Date() })
     const essay = await Essay.create({
       student: student.id,
       title: 'Essay',
@@ -910,5 +929,41 @@ describe('Learning API with real Mongo transactions and JWT', () => {
       .send({ learningSetSlug: 'set-4' })
       .expect(403)
     expect(blockedRes.body.error || blockedRes.body.message).toContain('3 lượt học thử')
+  })
+
+  it('leaves no orphaned in_progress session when Vocabulary.updateOne fails in standalone fallback', async () => {
+    const transaction = vi.spyOn(mongoose.connection, 'transaction').mockRejectedValue(
+      Object.assign(new Error('Transaction numbers are only allowed on a replica set member or mongos'), { code: 20 }),
+    )
+    const origUpdateOne = Vocabulary.updateOne.bind(Vocabulary)
+    let callCount = 0
+    const vocabSpy = vi.spyOn(Vocabulary, 'updateOne').mockImplementation((...args) => {
+      callCount += 1
+      if (callCount === 2) {
+        return Promise.reject(new Error('Injected vocabulary write failure'))
+      }
+      return origUpdateOne(...args)
+    })
+    try {
+      await auth(request(app).post('/api/sessions/start'))
+        .send({ learningSetSlug: 'daily-life' })
+        .expect(500)
+
+      // Because vocabulary upserts happen before LearningSession.create in standalone
+      // fallback, no orphaned in_progress session can remain even without a rollback delete.
+      expect(await LearningSession.countDocuments({ student: student._id })).toBe(0)
+
+      vocabSpy.mockRestore()
+      const retry = await auth(request(app).post('/api/sessions/start'))
+        .send({ learningSetSlug: 'daily-life' })
+        .expect(201)
+      expect(retry.body.data.status).toBe('in_progress')
+      expect(await LearningSession.countDocuments({ student: student._id, status: 'in_progress' })).toBe(1)
+      const savedWords = (await Vocabulary.find({ student: student._id }).select('word').lean()).map(w => w.word).sort()
+      expect(savedWords).toEqual(['commute', 'grocery', 'routine'])
+    } finally {
+      vocabSpy.mockRestore()
+      transaction.mockRestore()
+    }
   })
 })

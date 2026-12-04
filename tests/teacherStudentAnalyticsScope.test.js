@@ -9,6 +9,7 @@ import { getStudentAnalytics } from '../src/controllers/teacher.controller.js'
 
 vi.mock('../src/models/User.js', () => ({ default: { findById: vi.fn() } }))
 vi.mock('../src/models/Class.js', () => ({ default: { find: vi.fn() } }))
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Assignment.js', () => ({ default: { distinct: vi.fn() } }))
 vi.mock('../src/models/Essay.js', () => ({ default: { find: vi.fn() } }))
 vi.mock('../src/models/AIAnalysis.js', () => ({ default: { find: vi.fn() } }))

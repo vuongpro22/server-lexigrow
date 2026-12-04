@@ -8,7 +8,9 @@ import Class from '../models/Class.js'
 import WeeklyGoal from '../models/WeeklyGoal.js'
 import ChildLinkCode from '../models/ChildLinkCode.js'
 import ParentStudentLink from '../models/ParentStudentLink.js'
+import { studentClassFilter } from '../services/enrollment.service.js'
 import { activateParentStudentLink } from '../services/parentLink.service.js'
+import { userHasRole } from '../services/rbac.service.js'
 import { syncParentLinkedRooms } from '../services/socket.service.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
@@ -57,9 +59,9 @@ const generateLinkCode = () => Array.from(
 ).join('')
 
 /**
- * PARENT-01: ParentStudentLink is the source of truth. Never authorise a
- * parent from the denormalised User.children array, which can lag behind a
- * revocation.
+ * PARENT-01: ParentStudentLink is the only parent-student relation. Never
+ * authorise a parent from a cached `children` list on the request user, which
+ * can lag behind a revocation.
  */
 async function assertActiveChildLink(parentId, studentId, message) {
   const link = await ParentStudentLink.findOne({
@@ -242,14 +244,6 @@ export const unlinkGuardian = asyncHandler(async (req, res) => {
   link.revokedBy = req.user._id
   await link.save()
 
-  const repairs = await Promise.allSettled([
-    User.updateOne({ _id: req.user._id }, { $pull: { parents: link.parent } }),
-    User.updateOne({ _id: link.parent }, { $pull: { children: req.user._id } }),
-  ])
-  repairs.filter(result => result.status === 'rejected').forEach(result => {
-    console.error('[Parent] Failed to repair denormalised guardian arrays:', result.reason?.message)
-  })
-
   // The guardian may still have a live socket: remove it from this student's
   // notification, class, chat and essay-comment rooms immediately.
   await syncParentLinkedRooms(link.parent, { revokedStudentId: req.user._id })
@@ -299,8 +293,8 @@ export const linkChild = asyncHandler(async (req, res) => {
     const alreadyClaimed = await ChildLinkCode.findOne({ codeHash })
 
     if (alreadyClaimed && String(alreadyClaimed.usedBy) === String(req.user._id)) {
-      const child = await User.findOne({ _id: alreadyClaimed.student, role: 'student' })
-      if (!child) {
+      const child = await User.findOne({ _id: alreadyClaimed.student })
+      if (!child || !(await userHasRole(child, 'student'))) {
         throw new ErrorResponse('Invalid or expired link code', 400)
       }
 
@@ -318,13 +312,8 @@ export const linkChild = asyncHandler(async (req, res) => {
       }
 
       if (existingLink) {
-        // The first request already linked this child. Repair the
-        // denormalised arrays and return the same success payload so a
-        // double-click / second device is idempotent.
-        await Promise.all([
-          User.updateOne({ _id: req.user._id }, { $addToSet: { children: child._id } }),
-          User.updateOne({ _id: child._id }, { $addToSet: { parents: req.user._id } }),
-        ])
+        // The first request already linked this child. Return the same
+        // success payload so a double-click / second device is idempotent.
         await syncParentLinkedRooms(req.user._id)
         return res.status(200).json(buildLinkSuccess(existingLink, child))
       }
@@ -341,8 +330,8 @@ export const linkChild = asyncHandler(async (req, res) => {
   }
 
   try {
-    const child = await User.findOne({ _id: claimedCode.student, role: 'student' })
-    if (!child) {
+    const child = await User.findOne({ _id: claimedCode.student })
+    if (!child || !(await userHasRole(child, 'student'))) {
       throw new ErrorResponse('Invalid or expired link code', 400)
     }
 
@@ -401,14 +390,6 @@ export const unlinkChild = asyncHandler(async (req, res) => {
   link.revokedBy = req.user._id
   await link.save()
 
-  const repairs = await Promise.allSettled([
-    User.updateOne({ _id: req.user._id }, { $pull: { children: req.params.id } }),
-    User.updateOne({ _id: req.params.id }, { $pull: { parents: req.user._id } }),
-  ])
-  repairs.filter(result => result.status === 'rejected').forEach(result => {
-    console.error('[Parent] Failed to repair denormalised child arrays:', result.reason?.message)
-  })
-
   // Remove every connected session of this parent from the child's rooms
   // before returning, so notifications/chat/comments stop immediately.
   await syncParentLinkedRooms(req.user._id, { revokedStudentId: req.params.id })
@@ -455,7 +436,7 @@ export const getChildren = asyncHandler(async (req, res) => {
         .lean(),
       Alert.find({ student: child._id, isResolved: false }).select('type metric createdAt viewedByParents').lean(),
       buildChildGoals(child._id),
-      Class.findOne({ students: child._id, status: 'active' }).populate('teacher', 'name').select('name teacher').lean(),
+      studentClassFilter(child._id, { status: 'active' }).then(filter => Class.findOne(filter).sort({ updatedAt: -1 }).populate('teacher', 'name').select('name teacher').lean()),
     ])
 
     const analyses = latestEssays.length > 0

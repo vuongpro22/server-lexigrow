@@ -2,17 +2,25 @@ import SubscriptionPlan from '../models/SubscriptionPlan.js'
 import Subscription from '../models/Subscription.js'
 import PaymentTransaction from '../models/PaymentTransaction.js'
 import Class from '../models/Class.js'
+import { attachRoster } from '../services/enrollment.service.js'
 import User from '../models/User.js'
 import ParentStudentLink from '../models/ParentStudentLink.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import asyncHandler from '../utils/asyncHandler.js'
-import { createPayOSPaymentLink, verifyPayOSWebhookData } from '../services/payos.service.js'
+import { createPayOSPaymentLink, getPayOSPaymentInfo, verifyPayOSWebhookData } from '../services/payos.service.js'
 import { createManyNotifications } from '../services/notification.service.js'
 import { getUserEffectiveTier } from '../services/tier.service.js'
 import { logAction } from '../utils/auditLogger.js'
 import mongoose from 'mongoose'
+import { isKnownStandaloneTopology, isStandaloneTransactionError } from '../utils/mongoTransaction.js'
 import { renewalEndDate } from '../utils/subscriptionDates.js'
 import { findBestActiveSubscription, tierRank } from '../utils/subscriptionTier.js'
+import { getUserRoleCodes, userHasRole } from '../services/rbac.service.js'
+
+// Fields safe to return to the payer/beneficiary. In particular the PayOS
+// webhook payload can contain the payer's bank account details and must never
+// leave the server through a user-facing endpoint.
+const PAYMENT_STATUS_FIELDS = 'orderCode status planName tier billingCycle amount createdAt paidAt user purchasedBy'
 
 /**
  * @desc    Get all active subscription plans
@@ -36,7 +44,11 @@ export const getPlans = asyncHandler(async (req, res) => {
  * @access  Private
  */
 export const getMySubscription = asyncHandler(async (req, res) => {
-  const tierInfo = await getUserEffectiveTier(req.user)
+  const requestedRole = req.query?.role
+  const options = ['student', 'teacher'].includes(requestedRole) ? { targetRole: requestedRole } : undefined
+  const tierInfo = options
+    ? await getUserEffectiveTier(req.user, options)
+    : await getUserEffectiveTier(req.user)
   res.status(200).json({ success: true, data: tierInfo })
 })
 
@@ -45,9 +57,12 @@ export const getMySubscription = asyncHandler(async (req, res) => {
  * subscription beneficiary; the parent is the payer.
  */
 async function resolvePaymentTarget(buyer, studentId) {
-  if (buyer.role === 'parent') {
-    if (!studentId) {
-      throw new ErrorResponse('Vui lòng chọn học sinh cần mua gói.', 400)
+  const buyerRoles = await getUserRoleCodes(buyer)
+  const selfRoles = buyerRoles.filter(r => r === 'student' || r === 'teacher')
+
+  if (studentId) {
+    if (!buyerRoles.includes('parent')) {
+      throw new ErrorResponse('Chỉ tài khoản phụ huynh mới có thể mua gói cho học sinh khác.', 403)
     }
     if (!mongoose.isValidObjectId(studentId)) {
       throw new ErrorResponse('Học sinh không hợp lệ.', 400)
@@ -61,22 +76,23 @@ async function resolvePaymentTarget(buyer, studentId) {
       throw new ErrorResponse('Bạn chỉ có thể mua gói cho học sinh đã liên kết.', 403)
     }
     const child = await User.findById(studentId).select('name email role accountStatus englishLevel')
-    if (!child || child.role !== 'student') {
+    if (!child || !(await userHasRole(child, 'student'))) {
       throw new ErrorResponse('Học sinh không tồn tại.', 404)
     }
     if (child.accountStatus && child.accountStatus !== 'active') {
       throw new ErrorResponse('Tài khoản học sinh hiện không hoạt động.', 403)
     }
-    return { targetUser: child, targetRole: 'student', purchasedBy: buyer._id }
+    return { targetUser: child, targetRole: 'student', purchasedBy: buyer._id, allowedSelfRoles: [] }
   }
 
-  if (studentId) {
-    throw new ErrorResponse('Chỉ tài khoản phụ huynh mới có thể mua gói cho học sinh khác.', 403)
-  }
-  if (!['student', 'teacher'].includes(buyer.role)) {
+  if (selfRoles.length === 0) {
+    if (buyerRoles.includes('parent')) {
+      throw new ErrorResponse('Vui lòng chọn học sinh cần mua gói.', 400)
+    }
     throw new ErrorResponse('Tài khoản này không thể mua gói cước.', 403)
   }
-  return { targetUser: buyer, targetRole: buyer.role, purchasedBy: buyer._id }
+  const targetRole = selfRoles.includes(buyer.role) ? buyer.role : selfRoles[0]
+  return { targetUser: buyer, targetRole, purchasedBy: buyer._id, allowedSelfRoles: selfRoles }
 }
 
 /**
@@ -85,7 +101,7 @@ async function resolvePaymentTarget(buyer, studentId) {
  * @access  Private (parent)
  */
 export const getChildSubscription = asyncHandler(async (req, res) => {
-  if (req.user.role !== 'parent') {
+  if (!(await userHasRole(req.user, 'parent'))) {
     throw new ErrorResponse('Chỉ phụ huynh mới có quyền xem gói của học sinh.', 403)
   }
   if (!mongoose.isValidObjectId(req.params.studentId)) {
@@ -103,15 +119,14 @@ export const getChildSubscription = asyncHandler(async (req, res) => {
 
   const child = await User.findOne({
     _id: req.params.studentId,
-    role: 'student',
-  }).select('name email englishLevel accountStatus avatar')
-  if (!child) {
+  }).select('name email role englishLevel accountStatus avatar')
+  if (!child || !(await userHasRole(child, 'student'))) {
     throw new ErrorResponse('Học sinh không tồn tại.', 404)
   }
 
   const now = new Date()
   const [tierInfo, activeSubscriptions] = await Promise.all([
-    getUserEffectiveTier(child),
+    getUserEffectiveTier(child, { targetRole: 'student' }),
     Subscription.find({
       user: child._id,
       targetRole: 'student',
@@ -202,20 +217,23 @@ export function resolveClientUrl(req) {
 export const createPayment = asyncHandler(async (req, res) => {
   const { planSlug, billingCycle = 'monthly', studentId } = req.body
 
-  if (!planSlug) {
+  if (typeof planSlug !== 'string' || !planSlug.trim()) {
     throw new ErrorResponse('Vui lòng chọn gói cước (planSlug).', 400)
   }
+  const normalizedPlanSlug = planSlug.trim()
 
   if (!['monthly', 'yearly'].includes(billingCycle)) {
     throw new ErrorResponse('Chu kỳ thanh toán không hợp lệ (monthly hoặc yearly).', 400)
   }
 
-  const { targetUser, targetRole, purchasedBy } = await resolvePaymentTarget(req.user, studentId)
+  const { targetUser, targetRole: resolvedTargetRole, purchasedBy, allowedSelfRoles } = await resolvePaymentTarget(req.user, studentId)
 
-  const plan = await SubscriptionPlan.findOne({ slug: planSlug, isActive: true })
+  const plan = await SubscriptionPlan.findOne({ slug: normalizedPlanSlug, isActive: true })
   if (!plan) {
     throw new ErrorResponse('Gói cước không tồn tại hoặc đã ngừng cung cấp.', 404)
   }
+
+  const targetRole = allowedSelfRoles.includes(plan.targetRole) ? plan.targetRole : resolvedTargetRole
 
   // A plan must match the beneficiary's role, not the payer's role. This lets a
   // parent buy a Student plan for their child while still blocking teacher
@@ -229,8 +247,8 @@ export const createPayment = asyncHandler(async (req, res) => {
     )
   }
 
-  const amount = billingCycle === 'yearly' ? plan.yearlyPrice : plan.monthlyPrice
-  if (amount <= 0) {
+  const amount = Math.round(Number(billingCycle === 'yearly' ? plan.yearlyPrice : plan.monthlyPrice))
+  if (!Number.isSafeInteger(amount) || amount <= 0) {
     throw new ErrorResponse('Gói cước miễn phí không cần thanh toán.', 400)
   }
 
@@ -238,8 +256,8 @@ export const createPayment = asyncHandler(async (req, res) => {
   // lower subscription would add no benefit and only charge the user. This
   // applies to every payer (student, teacher, or parent buying for a child).
   {
-    const buyingForChild = req.user.role === 'parent'
-    const currentTier = await getUserEffectiveTier(targetUser)
+    const buyingForChild = String(targetUser._id) !== String(req.user._id)
+    const currentTier = await getUserEffectiveTier(targetUser, { targetRole: plan.targetRole })
     const currentRank = tierRank(currentTier?.tier)
     const planRank = tierRank(plan.tier)
     if (planRank < currentRank) {
@@ -283,6 +301,7 @@ export const createPayment = asyncHandler(async (req, res) => {
     targetRole: plan.targetRole,
     billingCycle,
     amount,
+    currency: 'VND',
     status: 'PENDING',
     payosPaymentLinkId: '',
     checkoutUrl: '',
@@ -399,9 +418,14 @@ async function notifySubscriptionActivated(claimed, subscription) {
  * @route   POST /api/payments/payos-webhook
  * @access  Public (Signature Verified)
  */
-export async function activatePaidTransaction(orderCodeNum, verifiedData) {
+export async function activatePaidTransaction(orderCodeNum, verifiedData, options = {}) {
+  const source = options.source === 'RECONCILE' ? 'RECONCILE' : 'WEBHOOK'
   const existing = await PaymentTransaction.findOne({ orderCode: orderCodeNum })
-  if (!existing || existing.status === 'PAID') return null
+  if (!existing || ['PAID', 'CANCELLED', 'EXPIRED'].includes(existing.status)) return null
+  const expectedCurrency = String(existing.currency || 'VND').toUpperCase()
+  if (verifiedData.currency && String(verifiedData.currency).toUpperCase() !== expectedCurrency) {
+    throw new ErrorResponse('Currency mismatch', 400, 'PAYMENT_CURRENCY_MISMATCH')
+  }
   if (verifiedData.amount !== undefined && Number(verifiedData.amount) !== existing.amount) {
     throw new ErrorResponse('Amount mismatch', 400, 'PAYMENT_AMOUNT_MISMATCH')
   }
@@ -411,9 +435,24 @@ export async function activatePaidTransaction(orderCodeNum, verifiedData) {
   const startDate = new Date()
   const activate = async (tx) => {
     const sessionOpt = tx ? { session: tx } : {}
+    const claimSet = {
+      status: 'ACTIVATING',
+      paidAt: existing.paidAt || new Date(),
+      activationSource: existing.activationSource || source,
+    }
+    if (source === 'WEBHOOK') {
+      // A late webhook may arrive after reconciliation already activated the
+      // order. It is still stored for audits, but the activation remains the
+      // single one performed by the first successful claim.
+      claimSet.webhookData = verifiedData
+      claimSet.webhookReceivedAt = new Date()
+    } else {
+      claimSet.reconcileData = options.providerResponse || verifiedData
+      claimSet.reconciledAt = new Date()
+    }
     const claimed = await PaymentTransaction.findOneAndUpdate(
       { orderCode: orderCodeNum, status: { $in: ['PENDING', 'ACTIVATING'] } },
-      { $set: { status: 'ACTIVATING', paidAt: existing.paidAt || new Date(), webhookData: verifiedData } },
+      { $set: claimSet },
       { new: true, ...sessionOpt },
     )
     if (!claimed) return null
@@ -427,12 +466,15 @@ export async function activatePaidTransaction(orderCodeNum, verifiedData) {
         { status: 'expired' },
         sessionOpt,
       )
-      await PaymentTransaction.updateOne(
+      const markedPaid = await PaymentTransaction.updateOne(
         { _id: claimed._id, status: 'ACTIVATING' },
         { $set: { status: 'PAID' } },
         sessionOpt,
       )
-      return { subscription: priorSubscription, claimed }
+      // Only the call that performs the ACTIVATING -> PAID transition owns the
+      // audit log and notifications. A concurrent duplicate must return null so
+      // the order is not announced twice.
+      return markedPaid?.modifiedCount === 1 ? { subscription: priorSubscription, claimed } : null
     }
     const previousQuery = Subscription.findOne({
       user: claimed.user,
@@ -464,38 +506,42 @@ export async function activatePaidTransaction(orderCodeNum, verifiedData) {
       { status: 'expired' },
       sessionOpt,
     )
-    await PaymentTransaction.updateOne(
+    const markedPaid = await PaymentTransaction.updateOne(
       { _id: claimed._id, status: 'ACTIVATING' },
       { $set: { status: 'PAID' } },
       sessionOpt,
     )
-    return { subscription, claimed }
+    return markedPaid?.modifiedCount === 1 ? { subscription, claimed } : null
   }
 
   let result = null
   let session = null
-  try {
-    session = await mongoose.startSession()
-    await session.withTransaction(async () => { result = await activate(session) })
-  } catch (err) {
-    const unsupported = err.code === 20 || (typeof err.message === 'string' && (
-      err.message.includes('Transaction numbers are only allowed on a replica set') ||
-      err.message.includes('does not support retryable writes') ||
-      err.message.includes('Transaction is not supported')
-    ))
-    if (!unsupported) {
-      if (err.code === 11000) return null
-      throw err
-    }
-    console.warn('[PayOS] MongoDB transaction unsupported; using resumable activation')
+  if (isKnownStandaloneTopology()) {
     try {
       result = await activate(null)
     } catch (fallbackErr) {
       if (fallbackErr.code === 11000) return null
       throw fallbackErr
     }
-  } finally {
-    if (session) await session.endSession()
+  } else {
+    try {
+      session = await mongoose.startSession()
+      await session.withTransaction(async () => { result = await activate(session) })
+    } catch (err) {
+      if (!isStandaloneTransactionError(err)) {
+        if (err.code === 11000) return null
+        throw err
+      }
+      console.warn('[PayOS] MongoDB transaction unsupported; using resumable activation')
+      try {
+        result = await activate(null)
+      } catch (fallbackErr) {
+        if (fallbackErr.code === 11000) return null
+        throw fallbackErr
+      }
+    } finally {
+      if (session) await session.endSession()
+    }
   }
 
   if (result) {
@@ -507,6 +553,7 @@ export async function activatePaidTransaction(orderCodeNum, verifiedData) {
       endDate: subscription.endDate,
       beneficiaryId: claimed.user,
       purchasedBy: claimed.purchasedBy || null,
+      activationSource: claimed.activationSource || source,
     })
     await notifySubscriptionActivated(claimed, subscription)
   }
@@ -538,11 +585,28 @@ export const payosWebhook = asyncHandler(async (req, res) => {
 
     try {
       const result = await activatePaidTransaction(orderCodeNum, verifiedData)
-      if (!result) return res.status(200).json({ success: true, message: 'Already processed or unknown order' })
+      if (!result) {
+        // A webhook can arrive after on-demand reconciliation already paid the
+        // order. Keep the original provider payload for audits, but never
+        // activate a second subscription.
+        await PaymentTransaction.updateOne(
+          {
+            orderCode: orderCodeNum,
+            status: { $in: ['ACTIVATING', 'PAID'] },
+            $or: [{ webhookData: null }, { webhookData: { $exists: false } }],
+          },
+          { $set: { webhookData: verifiedData, webhookReceivedAt: new Date() } },
+        )
+        return res.status(200).json({ success: true, message: 'Already processed or unknown order' })
+      }
     } catch (err) {
       if (err.code === 'PAYMENT_AMOUNT_MISMATCH') {
         console.error(`PayOS amount mismatch for order ${orderCodeNum}`)
         return res.status(400).json({ success: false, message: 'Amount mismatch' })
+      }
+      if (err.code === 'PAYMENT_CURRENCY_MISMATCH') {
+        console.error(`PayOS currency mismatch for order ${orderCodeNum}`)
+        return res.status(400).json({ success: false, message: 'Currency mismatch' })
       }
       throw err
     }
@@ -558,7 +622,7 @@ export const payosWebhook = asyncHandler(async (req, res) => {
  * @access  Private (Teacher)
  */
 export const getTeacherSponsorshipStatus = asyncHandler(async (req, res) => {
-  if (req.user.role !== 'teacher') {
+  if (!(await userHasRole(req.user, 'teacher'))) {
     throw new ErrorResponse('Chỉ tài khoản Giáo viên mới có quyền xem thông tin này.', 403)
   }
 
@@ -583,7 +647,7 @@ export const getTeacherSponsorshipStatus = asyncHandler(async (req, res) => {
   const sortedClassesQuery = typeof classesQuery?.sort === 'function'
     ? classesQuery.sort({ createdAt: 1, _id: 1 })
     : classesQuery
-  const classes = await sortedClassesQuery.populate('students', 'name email englishLevel')
+  const classes = await attachRoster(await sortedClassesQuery, { populate: 'name email englishLevel' })
 
   const uniqueStudentMap = new Map()
   classes.forEach((cls) => {
@@ -640,17 +704,63 @@ export const getMyTransactions = asyncHandler(async (req, res) => {
       { purchasedBy: req.user._id },
     ],
   })
+    .select(PAYMENT_STATUS_FIELDS)
     .sort({ createdAt: -1 })
     .limit(50)
     .populate('user', 'name')
   res.status(200).json({ success: true, count: transactions.length, data: transactions })
 })
 
+async function findOwnedPaymentStatus(orderCode, userId) {
+  return PaymentTransaction.findOne({
+    orderCode,
+    $or: [
+      { user: userId },
+      { purchasedBy: userId },
+    ],
+  })
+    .select(PAYMENT_STATUS_FIELDS)
+    .populate('user', 'name')
+    .lean()
+}
+
+function toPaymentStatusPayload(transaction) {
+  if (!transaction) return null
+  return {
+    ...transaction,
+    beneficiary: transaction.user,
+  }
+}
+
 export const getMyPaymentStatus = asyncHandler(async (req, res) => {
   const orderCode = Number(req.params.orderCode)
   if (!Number.isSafeInteger(orderCode) || orderCode <= 0) {
     throw new ErrorResponse('Invalid order code', 400, 'INVALID_ORDER_CODE')
   }
+  const transaction = await findOwnedPaymentStatus(orderCode, req.user._id)
+  if (!transaction) throw new ErrorResponse('Payment order not found', 404, 'PAYMENT_ORDER_NOT_FOUND')
+
+  res.status(200).json({
+    success: true,
+    data: toPaymentStatusPayload(transaction),
+  })
+})
+
+/**
+ * Ask PayOS for the authoritative status of one of the caller's orders and
+ * activate it if PayOS already confirms the payment. This is the fallback for
+ * local/dev or deployment setups where PayOS cannot reach our webhook URL; the
+ * webhook remains the primary path and both are idempotent.
+ *
+ * @route POST /api/payments/my-transactions/:orderCode/sync
+ * @access Private (payer or beneficiary)
+ */
+export const syncMyPaymentStatus = asyncHandler(async (req, res) => {
+  const orderCode = Number(req.params.orderCode)
+  if (!Number.isSafeInteger(orderCode) || orderCode <= 0) {
+    throw new ErrorResponse('Invalid order code', 400, 'INVALID_ORDER_CODE')
+  }
+
   const transaction = await PaymentTransaction.findOne({
     orderCode,
     $or: [
@@ -658,16 +768,63 @@ export const getMyPaymentStatus = asyncHandler(async (req, res) => {
       { purchasedBy: req.user._id },
     ],
   })
-    .select('orderCode status planName tier billingCycle amount createdAt paidAt user purchasedBy')
-    .populate('user', 'name')
-    .lean()
   if (!transaction) throw new ErrorResponse('Payment order not found', 404, 'PAYMENT_ORDER_NOT_FOUND')
 
-  res.status(200).json({
-    success: true,
-    data: {
-      ...transaction,
-      beneficiary: transaction.user,
-    },
-  })
+  // Already final: no need to spend a PayOS lookup.
+  if (['PAID', 'CANCELLED', 'EXPIRED'].includes(transaction.status)) {
+    const current = await findOwnedPaymentStatus(orderCode, req.user._id)
+    return res.status(200).json({ success: true, data: toPaymentStatusPayload(current) })
+  }
+
+  let payment
+  try {
+    payment = await getPayOSPaymentInfo(orderCode)
+  } catch (error) {
+    console.warn('[Payment] On-demand PayOS status lookup failed', {
+      orderCode,
+      code: error?.code || 'PAYOS_LOOKUP_FAILED',
+    })
+    throw new ErrorResponse('Unable to verify the payment with PayOS. Please try again.', 502, 'PAYOS_STATUS_LOOKUP_FAILED')
+  }
+
+  const providerAmount = Number(payment?.amount)
+  if (!Number.isSafeInteger(providerAmount) || !Number.isSafeInteger(transaction.amount)) {
+    throw new ErrorResponse('Invalid payment amount from PayOS.', 502, 'PAYOS_STATUS_INVALID')
+  }
+  if (Number(payment?.orderCode) !== orderCode) {
+    throw new ErrorResponse('Payment provider returned a different order.', 502, 'PAYOS_ORDER_MISMATCH')
+  }
+  const providerLinkId = payment?.paymentLinkId
+  if (providerLinkId && transaction.payosPaymentLinkId && providerLinkId !== transaction.payosPaymentLinkId) {
+    throw new ErrorResponse('Payment provider returned a different payment link.', 502, 'PAYOS_LINK_MISMATCH')
+  }
+  const expectedCurrency = String(transaction.currency || 'VND').toUpperCase()
+  if (payment?.currency && String(payment.currency).toUpperCase() !== expectedCurrency) {
+    throw new ErrorResponse('Currency mismatch', 400, 'PAYMENT_CURRENCY_MISMATCH')
+  }
+  if (providerAmount !== transaction.amount) {
+    throw new ErrorResponse('Amount mismatch', 400, 'PAYMENT_AMOUNT_MISMATCH')
+  }
+  const providerStatus = String(payment?.status || '').toUpperCase()
+
+  if (providerStatus === 'PAID') {
+    await activatePaidTransaction(orderCode, {
+      ...(transaction.webhookData || {}),
+      orderCode,
+      amount: providerAmount,
+      currency: payment.currency || expectedCurrency,
+      code: '00',
+      desc: 'Reconciled from PayOS payment status',
+      reference: payment.transactions?.at(-1)?.reference || '',
+    }, { source: 'RECONCILE', providerResponse: payment })
+  } else if (['CANCELLED', 'EXPIRED', 'FAILED'].includes(providerStatus)) {
+    const status = providerStatus === 'CANCELLED' ? 'CANCELLED' : 'EXPIRED'
+    await PaymentTransaction.updateOne(
+      { _id: transaction._id, status: 'PENDING' },
+      { $set: { status } },
+    )
+  }
+
+  const updated = await findOwnedPaymentStatus(orderCode, req.user._id)
+  res.status(200).json({ success: true, data: toPaymentStatusPayload(updated) })
 })

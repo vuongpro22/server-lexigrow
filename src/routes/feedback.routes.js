@@ -3,16 +3,16 @@ import {
   getPendingEssays, createFeedback,
   updateFeedback, submitFeedback, getFeedbackByEssay,
 } from '../controllers/feedback.controller.js'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 
 const router = Router()
 
 router.use(protect)
 
-router.get('/pending', authorize('teacher'), getPendingEssays)
+router.get('/pending', requirePermission('essay:grade'), getPendingEssays)
 router.get('/essay/:essayId', getFeedbackByEssay)
-router.post('/:essayId', authorize('teacher'), createFeedback)
-router.put('/:id', authorize('teacher'), updateFeedback)
-router.patch('/:id/submit', authorize('teacher'), submitFeedback)
+router.post('/:essayId', requirePermission('essay:grade'), createFeedback)
+router.put('/:id', requirePermission('essay:grade'), updateFeedback)
+router.patch('/:id/submit', requirePermission('essay:grade'), submitFeedback)
 
 export default router

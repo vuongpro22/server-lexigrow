@@ -16,11 +16,11 @@ describe('every admin router mounts adminLimiter after the auth guards', () => {
       const src = fs.readFileSync(new URL('../src/routes/' + name, import.meta.url), 'utf8')
       const lines = src.split('\n')
       const protectAt = lines.findIndex((l) => /router\.use\(protect/.test(l))
-      const adminAt = lines.findIndex((l) => /authorize\('admin'\)/.test(l))
+      const adminAt = lines.findIndex((l) => /router\.use\((protect, )?requirePermission\(/.test(l))
       const limitAt = lines.findIndex((l) => /router\.use\(adminLimiter\)/.test(l))
 
       expect(protectAt, 'protect must be mounted').toBeGreaterThanOrEqual(0)
-      expect(adminAt, 'authorize must be mounted').toBeGreaterThanOrEqual(0)
+      expect(adminAt, 'requirePermission must be mounted').toBeGreaterThanOrEqual(0)
       expect(limitAt, 'adminLimiter must be mounted').toBeGreaterThanOrEqual(0)
       // Order matters: the limiter keys on req.user, which only exists after protect.
       expect(limitAt).toBeGreaterThan(protectAt)

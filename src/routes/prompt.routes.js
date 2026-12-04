@@ -4,13 +4,13 @@ import {
   updatePrompt, deletePrompt, testPrompt,
   activatePrompt, deactivatePrompt,
 } from '../controllers/prompt.controller.js'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import { aiLearningLimiter } from '../middleware/learningRateLimit.js'
 
 const router = Router()
 
 router.use(protect)
-router.use(authorize('teacher'))
+router.use(requirePermission('prompt:manage'))
 
 router.route('/')
   .post(createPrompt)

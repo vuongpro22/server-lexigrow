@@ -1,7 +1,7 @@
 import { Router } from 'express'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import { submitPractice } from '../controllers/practice.controller.js'
 const router = Router()
-router.use(protect, authorize('student'))
+router.use(protect, requirePermission('vocab:practice'))
 router.post('/submit', submitPractice)
 export default router

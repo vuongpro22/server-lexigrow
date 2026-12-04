@@ -4,6 +4,8 @@ import Essay from '../models/Essay.js'
 import AIAnalysis from '../models/AIAnalysis.js'
 import User from '../models/User.js'
 import Class from '../models/Class.js'
+import { isEnrolledInAny } from '../services/enrollment.service.js'
+import { userHasRole } from '../services/rbac.service.js'
 import ParentStudentLink from '../models/ParentStudentLink.js'
 import ReviewEvent from '../models/ReviewEvent.js'
 import DailyQuest from '../models/DailyQuest.js'
@@ -17,31 +19,36 @@ import { calculateStreak } from '../utils/streak.js'
  * Resolve studentId based on caller's role and authorization
  */
 const resolveStudentId = async (req) => {
-  if (req.user.role === 'student') {
+  const isParent = await userHasRole(req.user, 'parent')
+  const isTeacher = await userHasRole(req.user, 'teacher')
+  const isStudent = await userHasRole(req.user, 'student')
+  const studentId = req.query.studentId
+
+  if (isStudent && (!studentId || String(studentId) === String(req.user._id) || (!isParent && !isTeacher))) {
     return req.user._id
   }
 
-  const studentId = req.query.studentId
   if (!studentId) {
     throw new ErrorResponse('Student ID is required in query parameters', 400)
   }
 
-  if (req.user.role === 'parent') {
+  let authorized = false
+  if (isParent) {
     const link = await ParentStudentLink.findOne({
       parent: req.user._id,
       student: studentId,
       status: 'active',
     })
-    if (!link) {
-      throw new ErrorResponse('Not authorized to view this student\'s progress', 403)
-    }
-  } else if (req.user.role === 'teacher') {
+    if (link) authorized = true
+  }
+  if (!authorized && isTeacher) {
     // Teachers can view students in their classes
-    const teacherClasses = await Class.find({ teacher: req.user._id })
-    const isMyStudent = teacherClasses.some(c => c.students.some(s => s.toString() === studentId))
-    if (!isMyStudent) {
-      throw new ErrorResponse('Not authorized to view this student\'s progress', 403)
-    }
+    const teacherClassIds = await Class.distinct('_id', { teacher: req.user._id })
+    const isMyStudent = await isEnrolledInAny(teacherClassIds, studentId)
+    if (isMyStudent) authorized = true
+  }
+  if (!authorized) {
+    throw new ErrorResponse('Not authorized to view this student\'s progress', 403)
   }
 
   return studentId
@@ -312,7 +319,7 @@ export const getStreak = asyncHandler(async (req, res) => {
   // A teacher or parent viewing a child must get the child's calendar day, not
   // their own timezone.
   let zone = req.user.learningProfile?.timezone
-  if (req.user.role !== 'student' && studentId.toString() !== req.user._id.toString()) {
+  if (studentId.toString() !== req.user._id.toString()) {
     const target = await User.findById(studentId).select('learningProfile').lean()
     zone = target?.learningProfile?.timezone || zone
   }

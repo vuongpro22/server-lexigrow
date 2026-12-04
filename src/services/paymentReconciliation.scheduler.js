@@ -31,9 +31,20 @@ async function releaseLeaseIfClaimed(transactionId, claimedWithLock) {
   )
 }
 
+function providerMatchesTransaction(provider, transaction) {
+  if (Number(provider?.orderCode) !== transaction.orderCode) return false
+  const expectedCurrency = String(transaction.currency || 'VND').toUpperCase()
+  if (provider?.currency && String(provider.currency).toUpperCase() !== expectedCurrency) return false
+  const amount = Number(provider?.amount)
+  if (!Number.isSafeInteger(amount) || amount !== transaction.amount) return false
+  if (provider?.paymentLinkId && transaction.payosPaymentLinkId
+    && provider.paymentLinkId !== transaction.payosPaymentLinkId) return false
+  return true
+}
+
 export async function reconcilePendingPayments({
   now = new Date(),
-  minAgeMs = 30 * 60 * 1000,
+  minAgeMs = 5 * 60 * 1000,
   limit = 50,
   dryRun = false,
   maxAttempts = DEFAULT_MAX_ATTEMPTS,
@@ -85,8 +96,15 @@ export async function reconcilePendingPayments({
           continue
         }
         const providerStatus = await getPayOSPaymentInfo(activeTx.orderCode)
-        if (providerStatus.status !== 'PAID' || providerStatus.amount !== activeTx.amount) {
-          result.pending++
+        const providerState = String(providerStatus.status || '').toUpperCase()
+        if (providerState !== 'PAID' || !providerMatchesTransaction(providerStatus, activeTx)) {
+          if (providerState === 'PAID') {
+            console.warn('[PaymentReconciliation] Provider order mismatch', { orderCode: activeTx.orderCode })
+            await recordReconcileFailure(activeTx._id, activeTx.reconcileAttempts, now, baseBackoffMs, maxBackoffMs)
+            result.failed++
+          } else {
+            result.pending++
+          }
           await releaseLeaseIfClaimed(activeTx._id, claimedWithLock)
           continue
         }
@@ -94,7 +112,8 @@ export async function reconcilePendingPayments({
           ...(activeTx.webhookData || {}),
           orderCode: activeTx.orderCode,
           amount: activeTx.amount,
-        })
+          currency: providerStatus.currency || activeTx.currency || 'VND',
+        }, { source: 'RECONCILE', providerResponse: providerStatus })
         await releaseLeaseIfClaimed(activeTx._id, claimedWithLock)
         if (activation) result.paid++
         else result.pending++
@@ -102,9 +121,10 @@ export async function reconcilePendingPayments({
       }
 
       const payment = await getPayOSPaymentInfo(activeTx.orderCode)
-      if (payment.status === 'PAID') {
-        if (payment.amount !== activeTx.amount) {
-          console.warn('[PaymentReconciliation] Provider amount mismatch', { orderCode: activeTx.orderCode })
+      const paymentState = String(payment.status || '').toUpperCase()
+      if (paymentState === 'PAID') {
+        if (!providerMatchesTransaction(payment, activeTx)) {
+          console.warn('[PaymentReconciliation] Provider order/amount/currency mismatch', { orderCode: activeTx.orderCode })
           await recordReconcileFailure(activeTx._id, activeTx.reconcileAttempts, now, baseBackoffMs, maxBackoffMs)
           result.failed++
           continue
@@ -116,15 +136,16 @@ export async function reconcilePendingPayments({
         const activation = await activatePaidTransaction(activeTx.orderCode, {
           orderCode: activeTx.orderCode,
           amount: payment.amount,
+          currency: payment.currency || activeTx.currency || 'VND',
           code: '00',
           desc: 'Reconciled from PayOS payment status',
           reference: payment.transactions?.at(-1)?.reference || '',
-        })
+        }, { source: 'RECONCILE', providerResponse: payment })
         await releaseLeaseIfClaimed(activeTx._id, claimedWithLock)
         if (activation) result.paid++
         else result.pending++
-      } else if (payment.status === 'CANCELLED' || payment.status === 'EXPIRED' || payment.status === 'FAILED') {
-        const status = payment.status === 'CANCELLED' ? 'CANCELLED' : 'EXPIRED'
+      } else if (paymentState === 'CANCELLED' || paymentState === 'EXPIRED' || paymentState === 'FAILED') {
+        const status = paymentState === 'CANCELLED' ? 'CANCELLED' : 'EXPIRED'
         if (dryRun) {
           result.wouldClose++
           continue
@@ -154,7 +175,7 @@ export function schedulePaymentReconciliation() {
   if (process.env.PAYMENT_RECONCILIATION_ENABLED === 'false') {
     return null
   }
-  return cron.schedule('*/10 * * * *', async () => {
+  return cron.schedule('*/5 * * * *', async () => {
     try {
       const dryRun = process.env.PAYMENT_RECONCILIATION_DRY_RUN === 'true'
       console.info('[PaymentReconciliation] Check completed:', await reconcilePendingPayments({ dryRun }))

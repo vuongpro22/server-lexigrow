@@ -1,5 +1,6 @@
 import Alert from '../models/Alert.js'
 import Class from '../models/Class.js'
+import { attachRoster } from './enrollment.service.js'
 import Essay from '../models/Essay.js'
 import AIAnalysis from '../models/AIAnalysis.js'
 import Vocabulary from '../models/Vocabulary.js'
@@ -10,7 +11,7 @@ import Vocabulary from '../models/Vocabulary.js'
  */
 export const runAlertCheck = async (teacherId) => {
   try {
-    const classes = await Class.find({ teacher: teacherId }).populate('students', 'name')
+    const classes = await attachRoster(await Class.find({ teacher: teacherId }), { populate: 'name' })
     const allStudents = [...new Map(
       classes.flatMap(c => c.students.map(s => [s._id.toString(), { student: s, class: c }]))
     ).values()]
@@ -70,8 +71,8 @@ export const runAlertCheck = async (teacherId) => {
     for (const cls of classes) {
       const threshold = 100
       let readyCount = 0
-      for (const studentId of cls.students) {
-        const count = await Vocabulary.countDocuments({ student: studentId })
+      for (const student of cls.students) {
+        const count = await Vocabulary.countDocuments({ student: student._id })
         if (count >= threshold) readyCount++
       }
       if (readyCount >= cls.students.length * 0.8 && cls.students.length > 0) {

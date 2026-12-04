@@ -1,5 +1,6 @@
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/config/db.js', () => ({
   default: vi.fn().mockImplementation(() => Promise.resolve()),
 }))
@@ -9,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   classUpdateMany: vi.fn(),
   classUpdateOne: vi.fn(),
   classDistinct: vi.fn(),
+  classFind: vi.fn(),
   userFindById: vi.fn(),
   quotaLockCreate: vi.fn(),
   quotaLockFindOneAndUpdate: vi.fn(),
@@ -37,6 +39,7 @@ vi.mock('../src/models/Class.js', () => ({
     updateMany: (...a) => mocks.classUpdateMany(...a),
     updateOne: (...a) => mocks.classUpdateOne(...a),
     distinct: (...a) => mocks.classDistinct(...a),
+    find: (filter) => ({ distinct: () => mocks.classFind(filter) }),
   },
 }))
 
@@ -112,6 +115,7 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = { _id: 'admin_1', role: 'admin', name: 'Mock Admin' }
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
   optionalAuth: (req, res, next) => next(),
 }))
@@ -119,8 +123,10 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
 import request from 'supertest'
 import mongoose from 'mongoose'
 import app from '../src/index.js'
+import { enrollmentRows, resetEnrollments, rosterOf, seedEnrollments } from './helpers/fakeEnrollment.js'
 
 beforeEach(() => {
+  resetEnrollments()
   vi.clearAllMocks()
   mocks.auditLogCreate.mockResolvedValue({ _id: 'audit_1' })
   mocks.classUpdateMany.mockResolvedValue({ modifiedCount: 0 })
@@ -133,46 +139,39 @@ beforeEach(() => {
 })
 
 describe('POST /api/classes/admin/transfer', () => {
-  it('leaves the old class untouched when the target class does not exist', async () => {
-    const fromClass = {
-      _id: 'class_old',
-      name: 'Old',
-      students: ['student_1'],
-      save: vi.fn().mockResolvedValue(true),
-    }
+  const activeStudent = { _id: 'student_1', email: 's@x.com', role: 'student', accountStatus: 'active' }
 
-    mocks.userFindById.mockResolvedValue({ _id: 'student_1', email: 's@x.com', role: 'student', accountStatus: 'active' })
-    mocks.classFindById.mockImplementation((id) => {
-      if (id === 'class_missing') return Promise.resolve(null)
-      if (id === 'class_old') return Promise.resolve(fromClass)
-      return Promise.resolve(null)
-    })
+  it('leaves the old class untouched when the target class does not exist', async () => {
+    seedEnrollments('class_old', ['student_1'])
+    const fromClass = { _id: 'class_old', name: 'Old' }
+
+    mocks.userFindById.mockResolvedValue(activeStudent)
+    mocks.classFindById.mockImplementation((id) => Promise.resolve(id === 'class_old' ? fromClass : null))
 
     const res = await request(app)
       .post('/api/classes/admin/transfer')
       .send({ studentId: 'student_1', fromClassId: 'class_old', toClassId: 'class_missing' })
 
     expect(res.status).toBe(404)
-    expect(fromClass.save).not.toHaveBeenCalled()
-    expect(fromClass.students).toEqual(['student_1'])
-    expect(mocks.classUpdateMany).not.toHaveBeenCalled()
+    expect(rosterOf('class_old')).toEqual(['student_1'])
+    expect(enrollmentRows({ class: 'class_missing' })).toEqual([])
   })
 
   it('rejects a transfer of a suspended student or into an archived class', async () => {
-    mocks.userFindById.mockResolvedValue({ _id: 'student_1', email: 's@x.com', role: 'student', accountStatus: 'suspended' })
-    mocks.classFindById.mockResolvedValue({ _id: 'class_new', name: 'New', students: [], status: 'active' })
+    mocks.userFindById.mockResolvedValue({ ...activeStudent, accountStatus: 'suspended' })
+    mocks.classFindById.mockResolvedValue({ _id: 'class_new', name: 'New', status: 'active' })
     await request(app)
       .post('/api/classes/admin/transfer')
       .send({ studentId: 'student_1', toClassId: 'class_new' })
       .expect(404)
 
-    mocks.userFindById.mockResolvedValue({ _id: 'student_1', email: 's@x.com', role: 'student', accountStatus: 'active' })
-    mocks.classFindById.mockResolvedValue({ _id: 'class_new', name: 'New', students: [], status: 'archived' })
+    mocks.userFindById.mockResolvedValue(activeStudent)
+    mocks.classFindById.mockResolvedValue({ _id: 'class_new', name: 'New', status: 'archived' })
     await request(app)
       .post('/api/classes/admin/transfer')
       .send({ studentId: 'student_1', toClassId: 'class_new' })
       .expect(400)
-    expect(mocks.classUpdateOne).not.toHaveBeenCalled()
+    expect(enrollmentRows()).toEqual([])
   })
 
   it('rejects a transfer to the same class', async () => {
@@ -185,10 +184,11 @@ describe('POST /api/classes/admin/transfer', () => {
   })
 
   it('records an audit entry when the transfer succeeds', async () => {
-    const fromClass = { _id: 'class_old', name: 'Old', students: ['student_1'], save: vi.fn().mockResolvedValue(true) }
-    const toClass = { _id: 'class_new', name: 'New', students: [], save: vi.fn().mockResolvedValue(true) }
+    seedEnrollments('class_old', ['student_1'])
+    const fromClass = { _id: 'class_old', name: 'Old' }
+    const toClass = { _id: 'class_new', name: 'New' }
 
-    mocks.userFindById.mockResolvedValue({ _id: 'student_1', email: 's@x.com', role: 'student', accountStatus: 'active' })
+    mocks.userFindById.mockResolvedValue(activeStudent)
     mocks.classFindById.mockImplementation((id) => Promise.resolve(id === 'class_old' ? fromClass : toClass))
 
     const res = await request(app)
@@ -196,14 +196,9 @@ describe('POST /api/classes/admin/transfer', () => {
       .send({ studentId: 'student_1', fromClassId: 'class_old', toClassId: 'class_new' })
 
     expect(res.status).toBe(200)
-    expect(mocks.classUpdateOne).toHaveBeenCalledWith(
-      { _id: 'class_old' },
-      { $pull: { students: 'student_1' } }
-    )
-    expect(mocks.classUpdateOne).toHaveBeenCalledWith(
-      { _id: 'class_new' },
-      { $addToSet: { students: 'student_1' }, $pull: { pendingStudents: 'student_1' } }
-    )
+    expect(rosterOf('class_old')).toEqual([])
+    expect(rosterOf('class_old', 'removed')).toEqual(['student_1'])
+    expect(rosterOf('class_new')).toEqual(['student_1'])
     expect(mocks.auditLogCreate).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'TRANSFER_STUDENT', targetId: 'class_new' })
     )
@@ -216,9 +211,10 @@ describe('POST /api/classes/admin/transfer', () => {
       endSession: vi.fn().mockResolvedValue(undefined),
     })
     mongoose.connection.readyState = 1
-    const fromClass = { _id: 'class_old', teacher: 'teacher_1', students: ['student_1'] }
-    const toClass = { _id: 'class_new', teacher: 'teacher_1', students: [], status: 'active' }
-    mocks.userFindById.mockResolvedValue({ _id: 'student_1', email: 's@x.com', role: 'student', accountStatus: 'active' })
+    seedEnrollments('class_old', ['student_1'])
+    const fromClass = { _id: 'class_old', teacher: 'teacher_1' }
+    const toClass = { _id: 'class_new', teacher: 'teacher_1', status: 'active' }
+    mocks.userFindById.mockResolvedValue(activeStudent)
     mocks.classFindById.mockImplementation((id) => Promise.resolve(id === 'class_old' ? fromClass : toClass))
 
     try {
@@ -228,14 +224,8 @@ describe('POST /api/classes/admin/transfer', () => {
         .expect(200)
 
       expect(startSession).toHaveBeenCalledOnce()
-      expect(mocks.classUpdateOne).toHaveBeenCalledWith(
-        { _id: 'class_new' },
-        { $addToSet: { students: 'student_1' }, $pull: { pendingStudents: 'student_1' } },
-      )
-      expect(mocks.classUpdateOne).toHaveBeenCalledWith(
-        { _id: 'class_old' },
-        { $pull: { students: 'student_1' } },
-      )
+      expect(rosterOf('class_new')).toEqual(['student_1'])
+      expect(rosterOf('class_old')).toEqual([])
     } finally {
       startSession.mockRestore()
       mongoose.connection.readyState = previousReadyState
@@ -243,41 +233,37 @@ describe('POST /api/classes/admin/transfer', () => {
   })
 
   it('only vacates active classes when no source class is given', async () => {
-    const toClass = { _id: 'class_new', name: 'New', students: [], save: vi.fn().mockResolvedValue(true) }
+    // Archived classes keep their historical roster.
+    seedEnrollments('class_active', ['student_1'])
+    seedEnrollments('class_archived', ['student_1'])
+    const toClass = { _id: 'class_new', name: 'New' }
 
-    mocks.userFindById.mockResolvedValue({ _id: 'student_1', email: 's@x.com', role: 'student', accountStatus: 'active' })
+    mocks.userFindById.mockResolvedValue(activeStudent)
     mocks.classFindById.mockResolvedValue(toClass)
+    mocks.classFind.mockResolvedValue(['class_active'])
 
     const res = await request(app)
       .post('/api/classes/admin/transfer')
       .send({ studentId: 'student_1', toClassId: 'class_new' })
 
     expect(res.status).toBe(200)
-
-    // The target must be excluded from the pull, otherwise its roster is emptied.
-    const pullFilter = mocks.classUpdateMany.mock.calls[0][0]
-    // Archived classes keep their historical roster.
-    expect(pullFilter).toEqual({
-      students: 'student_1',
-      _id: { $ne: 'class_new' },
+    // The target must be excluded, otherwise the new membership is ended too.
+    expect(mocks.classFind).toHaveBeenCalledWith({
+      _id: { $in: ['class_active', 'class_archived'], $ne: 'class_new' },
       status: 'active',
     })
-
-    // Membership is asserted atomically rather than through the stale snapshot.
-    expect(mocks.classUpdateOne).toHaveBeenCalledWith(
-      { _id: 'class_new' },
-      { $addToSet: { students: 'student_1' }, $pull: { pendingStudents: 'student_1' } }
-    )
-    expect(toClass.save).not.toHaveBeenCalled()
+    expect(rosterOf('class_active')).toEqual([])
+    expect(rosterOf('class_archived')).toEqual(['student_1'])
+    expect(rosterOf('class_new')).toEqual(['student_1'])
   })
 
   it('refuses to transfer a student into a class they already attend', async () => {
     // Accepting it would only drop the student from the source while the UI
     // reports a transfer.
-    const toClass = { _id: 'class_new', name: 'New', students: ['student_1'], save: vi.fn().mockResolvedValue(true) }
-
-    mocks.userFindById.mockResolvedValue({ _id: 'student_1', email: 's@x.com', role: 'student', accountStatus: 'active' })
-    mocks.classFindById.mockResolvedValue(toClass)
+    seedEnrollments('class_new', ['student_1'])
+    seedEnrollments('class_other', ['student_1'])
+    mocks.userFindById.mockResolvedValue(activeStudent)
+    mocks.classFindById.mockResolvedValue({ _id: 'class_new', name: 'New' })
 
     const res = await request(app)
       .post('/api/classes/admin/transfer')
@@ -286,50 +272,49 @@ describe('POST /api/classes/admin/transfer', () => {
     expect(res.status).toBe(409)
     expect(res.body.error).toBe('Student is already in the target class')
     expect(res.body.code).toBe('STUDENT_ALREADY_IN_CLASS')
-    expect(mocks.classUpdateOne).not.toHaveBeenCalled()
-    expect(mocks.classUpdateMany).not.toHaveBeenCalled()
-    expect(mocks.auditCreate).not.toHaveBeenCalled()
+    expect(rosterOf('class_other')).toEqual(['student_1'])
+    expect(mocks.auditLogCreate).not.toHaveBeenCalled()
   })
 })
 
 describe('POST /api/classes/admin/:id/unenroll', () => {
-  function makeRoster(fields = {}) {
-    return { _id: 'class_1', name: 'Roster', teacher: 'teacher_1', students: ['student_1'], pendingStudents: ['student_2'], save: vi.fn().mockResolvedValue(true), ...fields }
-  }
+  // forceUnenrollStudent only accepts real ObjectIds.
+  const enrolledId = '64b000000000000000000001'
+  const pendingId = '64b000000000000000000002'
+  const strangerId = '64b000000000000000000009'
+
+  beforeEach(() => {
+    seedEnrollments('class_1', [enrolledId])
+    seedEnrollments('class_1', [pendingId], 'pending')
+    mocks.classFindById.mockResolvedValue({ _id: 'class_1', name: 'Roster', teacher: 'teacher_1' })
+  })
 
   it('rejects a request without a studentId', async () => {
-    mocks.classFindById.mockResolvedValue(makeRoster())
     const res = await request(app).post('/api/classes/admin/class_1/unenroll').send({})
     expect(res.status).toBe(400)
     expect(mocks.auditLogCreate).not.toHaveBeenCalled()
   })
 
   it('refuses to report a removal for a student who is not in the class', async () => {
-    const cls = makeRoster()
-    mocks.classFindById.mockResolvedValue(cls)
-    const res = await request(app).post('/api/classes/admin/class_1/unenroll').send({ studentId: 'student_9' })
+    const res = await request(app).post('/api/classes/admin/class_1/unenroll').send({ studentId: strangerId })
     expect(res.status).toBe(404)
-    expect(cls.save).not.toHaveBeenCalled()
+    expect(rosterOf('class_1')).toEqual([enrolledId])
     expect(mocks.auditLogCreate).not.toHaveBeenCalled()
   })
 
   it('removes an enrolled student and audits it', async () => {
-    const cls = makeRoster()
-    mocks.classFindById.mockResolvedValue(cls)
-    const res = await request(app).post('/api/classes/admin/class_1/unenroll').send({ studentId: 'student_1' })
+    const res = await request(app).post('/api/classes/admin/class_1/unenroll').send({ studentId: enrolledId })
     expect(res.status).toBe(200)
-    expect(cls.students).toEqual([])
-    expect(cls.pendingStudents).toEqual(['student_2'])
+    expect(rosterOf('class_1')).toEqual([])
+    expect(rosterOf('class_1', 'pending')).toEqual([pendingId])
     expect(mocks.auditLogCreate).toHaveBeenCalledWith(expect.objectContaining({ action: 'FORCE_UNENROLL_STUDENT' }))
   })
 
   it('also clears a pending join request', async () => {
-    const cls = makeRoster()
-    mocks.classFindById.mockResolvedValue(cls)
-    const res = await request(app).post('/api/classes/admin/class_1/unenroll').send({ studentId: 'student_2' })
+    const res = await request(app).post('/api/classes/admin/class_1/unenroll').send({ studentId: pendingId })
     expect(res.status).toBe(200)
-    expect(cls.pendingStudents).toEqual([])
-    expect(cls.students).toEqual(['student_1'])
+    expect(rosterOf('class_1', 'pending')).toEqual([])
+    expect(rosterOf('class_1')).toEqual([enrolledId])
   })
 })
 
@@ -439,8 +424,7 @@ describe('GET /api/admin/approvals query handling', () => {
     const skip = vi.fn().mockReturnValue({ limit })
     const sort = vi.fn().mockReturnValue({ skip })
     const select = vi.fn().mockReturnValue({ sort })
-    const populate = vi.fn().mockReturnValue({ select })
-    mocks.userFind.mockReturnValue({ populate })
+    mocks.userFind.mockReturnValue({ select })
     mocks.userCountDocuments.mockResolvedValue(500)
 
     await request(app).get('/api/admin/approvals?limit=100000').expect(200)
@@ -451,7 +435,7 @@ describe('GET /api/admin/approvals query handling', () => {
 
 describe('POST /api/classes/admin/:id/enroll', () => {
   it('refuses to enroll a student into an archived class', async () => {
-    const cls = { _id: 'class_a', name: 'A', status: 'archived', students: [], pendingStudents: [], save: vi.fn() }
+    const cls = { _id: 'class_a', name: 'A', status: 'archived', save: vi.fn() }
     mocks.classFindById.mockResolvedValue(cls)
 
     const res = await request(app)

@@ -14,6 +14,7 @@ import Notification from '../src/models/Notification.js'
 import { respondParentRequest } from '../src/controllers/notification.controller.js'
 import { updateUserRole, updateUserStatus, resetUserPassword, deleteUser } from '../src/controllers/admin.user.controller.js'
 import { forceReleaseAdminMutationLock } from '../src/services/adminMutationLock.service.js'
+import { syncPrimaryRole } from '../src/services/rbac.service.js'
 
 let mongo, otherConnection, admins
 const app = express()
@@ -140,7 +141,7 @@ describe('AD-01 admin membership concurrency on standalone MongoDB', () => {
     const findById = User.findById.bind(User)
     vi.spyOn(User, 'findById').mockImplementationOnce(async id => {
       const snapshot = await findById(id)
-      await User.updateOne({ _id: id }, { $set: { role: 'admin' } })
+      await syncPrimaryRole(id, 'admin')
       return snapshot
     })
     await request(app).post(`/notifications/${notice.id}/respond`).send({ action: 'reject' }).expect(409)

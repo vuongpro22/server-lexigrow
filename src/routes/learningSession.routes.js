@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import {
   startLearningSession,
   getCurrentSession,
@@ -15,8 +15,8 @@ import {
 } from '../controllers/learningHistory.controller.js'
 
 const router = Router()
-router.get('/round-counts', protect, authorize('student', 'admin'), getRoundCounts)
-router.use(protect, authorize('student'))
+router.get('/round-counts', protect, requirePermission('vocab:practice', 'content:manage'), getRoundCounts)
+router.use(protect, requirePermission('vocab:practice'))
 router.post('/start', startLearningSession)
 router.get('/current', getCurrentSession)
 router.get('/by-essay/:essayId', getSessionForEssay)

@@ -14,6 +14,7 @@ requireIsolatedTestExecution('seedEarlyWarningAlerts', {
 import connectDB from '../src/config/db.js'
 import User from '../src/models/User.js'
 import Class from '../src/models/Class.js'
+import { enroll } from '../src/services/enrollment.service.js'
 import Alert from '../src/models/Alert.js'
 import Notification from '../src/models/Notification.js'
 
@@ -114,7 +115,6 @@ async function seedEarlyWarningAlerts() {
           schedule: 'Thứ 2 - Thứ 4 - Thứ 6 (19:30 - 21:00)',
           status: 'active',
           teacher: teacher._id,
-          students: studentDocs.slice(0, 3).map((s) => s._id),
           code: `EWA-${Math.floor(1000 + Math.random() * 9000)}`,
         })
         const c2 = await Class.create({
@@ -123,18 +123,16 @@ async function seedEarlyWarningAlerts() {
           schedule: 'Thứ 3 - Thứ 5 - Thứ 7 (20:00 - 21:30)',
           status: 'active',
           teacher: teacher._id,
-          students: studentDocs.slice(2).map((s) => s._id),
           code: `EWA-${Math.floor(1000 + Math.random() * 9000)}`,
         })
+        for (const s of studentDocs.slice(0, 3)) await enroll(c1._id, s._id, { approvedBy: teacher._id })
+        for (const s of studentDocs.slice(2)) await enroll(c2._id, s._id, { approvedBy: teacher._id })
         teacherClasses = [c1, c2]
       } else {
         // Ensure demo students are enrolled in the teacher's classes
         for (let i = 0; i < teacherClasses.length; i++) {
           const cls = teacherClasses[i]
-          const existingStudents = (cls.students || []).map(id => id.toString())
-          const newStudents = studentDocs.map(s => s._id.toString())
-          cls.students = Array.from(new Set([...existingStudents, ...newStudents]))
-          await cls.save()
+          for (const s of studentDocs) await enroll(cls._id, s._id, { approvedBy: teacher._id })
         }
       }
 

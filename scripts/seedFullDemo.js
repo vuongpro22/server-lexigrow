@@ -19,6 +19,8 @@ if (typeof seedPassword !== 'string' || seedPassword.length < 12) {
 import connectDB from '../src/config/db.js'
 import User from '../src/models/User.js'
 import Class from '../src/models/Class.js'
+import Enrollment from '../src/models/Enrollment.js'
+import { enroll } from '../src/services/enrollment.service.js'
 import Assignment from '../src/models/Assignment.js'
 import LearningSet from '../src/models/LearningSet.js'
 import Vocabulary from '../src/models/Vocabulary.js'
@@ -403,16 +405,12 @@ async function seedFullDemo() {
       parent.role = 'parent'
       parent.password = seedPassword
       parent.accountStatus = 'active'
-      parent.children = [student._id]
       await parent.save()
     } else {
       console.log('Existing demo parent left unchanged.')
     }
 
-    // Link Parent & Student
-    student.parents = [parent._id]
-    await student.save()
-
+    // Link Parent & Student (ParentStudentLink is the only relationship record)
     await ParentStudentLink.findOneAndUpdate(
       { parent: parent._id, student: student._id },
       {
@@ -531,10 +529,14 @@ async function seedFullDemo() {
         schedule: 'Thứ 3 - Thứ 5 - Thứ 7 (19:30 - 21:00)',
         status: 'active',
         teacher: teacher._id,
-        students: studentIds,
       },
       { upsert: true, returnDocument: 'after' }
     )
+    await Enrollment.updateMany(
+      { class: mainClass._id, student: { $nin: studentIds }, status: { $ne: 'removed' } },
+      { $set: { status: 'removed', removedAt: new Date() } }
+    )
+    for (const studentId of studentIds) await enroll(mainClass._id, studentId, { approvedBy: teacher._id })
     console.log(`✅ Seeded Class "${mainClass.name}" with ${studentIds.length} enrolled students.`)
 
     // ─────────────────────────────────────────────────────────────
@@ -870,9 +872,9 @@ async function seedFullDemo() {
     })
 
     // Ensure student Minh is only enrolled in the demo class
-    await Class.updateMany(
-      { _id: { $ne: mainClass._id } },
-      { $pull: { students: student._id } }
+    await Enrollment.updateMany(
+      { student: student._id, class: { $ne: mainClass._id }, status: { $ne: 'removed' } },
+      { $set: { status: 'removed', removedAt: new Date() } }
     )
 
     // ── ASSIGNMENT 1: 14 students submitted, 1 missed (Trần Thị Mai Linh) ──

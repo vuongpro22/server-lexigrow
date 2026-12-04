@@ -28,7 +28,7 @@ import {
   deleteAnnouncement,
 } from '../controllers/admin.announcement.controller.js'
 
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import { adminLimiter } from '../middleware/rateLimit.middleware.js'
 
 const router = Router()
@@ -43,41 +43,42 @@ const devOnly = (req, res, next) => {
 }
 
 router.use(protect)
-router.use(authorize('admin'))
+// Any admin-console permission opens the router; each route then checks its own.
+router.use(requirePermission('audit:read', 'system:configure', 'ai:configure', 'user:manage', 'announcement:manage'))
 router.use(adminLimiter)
 
 // ── System / Audit ────────────────────────────────────────
-router.get('/logs', getAuditLogs)
-router.get('/analytics', getSystemAnalytics)
-router.post('/logs/seed', devOnly, seedMockData)
-router.delete('/mutation-lock', forceReleaseMutationLock)
+router.get('/logs', requirePermission('audit:read'), getAuditLogs)
+router.get('/analytics', requirePermission('audit:read'), getSystemAnalytics)
+router.post('/logs/seed', requirePermission('audit:read'), devOnly, seedMockData)
+router.delete('/mutation-lock', requirePermission('system:configure'), forceReleaseMutationLock)
 
 // ── Config routes ─────────────────────────────────────────
-router.get('/config', getConfigs)
-router.put('/config', updateConfigs)
+router.get('/config', requirePermission('system:configure'), getConfigs)
+router.put('/config', requirePermission('system:configure'), updateConfigs)
 
 // ── AI Monitoring routes ──────────────────────────────────
-router.get('/ai/logs', getAILogs)
-router.get('/ai/monitoring', getAIMonitoringAnalytics)
+router.get('/ai/logs', requirePermission('ai:configure'), getAILogs)
+router.get('/ai/monitoring', requirePermission('ai:configure'), getAIMonitoringAnalytics)
 
 // ── User Management routes ────────────────────────────────
-router.get('/users', getUsers)
-router.patch('/users/:id/status', updateUserStatus)
-router.patch('/users/:id/role', updateUserRole)
-router.post('/users/:id/reset-password', resetUserPassword)
-router.delete('/users/:id', deleteUser)
+router.get('/users', requirePermission('user:manage'), getUsers)
+router.patch('/users/:id/status', requirePermission('user:manage'), updateUserStatus)
+router.patch('/users/:id/role', requirePermission('user:manage'), updateUserRole)
+router.post('/users/:id/reset-password', requirePermission('user:manage'), resetUserPassword)
+router.delete('/users/:id', requirePermission('user:manage'), deleteUser)
 
 // ── Approval routes ───────────────────────────────────────
-router.get('/approvals', getPendingApprovals)
-router.post('/approvals/:id/approve', approveUser)
-router.post('/approvals/:id/reject', rejectUser)
-router.post('/approvals/:id/verify-via-student', sendStudentVerification)
+router.get('/approvals', requirePermission('user:manage'), getPendingApprovals)
+router.post('/approvals/:id/approve', requirePermission('user:manage'), approveUser)
+router.post('/approvals/:id/reject', requirePermission('user:manage'), rejectUser)
+router.post('/approvals/:id/verify-via-student', requirePermission('user:manage'), sendStudentVerification)
 
 // ── Announcement routes ───────────────────────────────────
-router.get('/announcements', listAnnouncements)
-router.get('/announcements/stats', getAnnouncementStats)
-router.post('/announcements', createAnnouncement)
-router.patch('/announcements/:id', updateAnnouncement)
-router.delete('/announcements/:id', deleteAnnouncement)
+router.get('/announcements', requirePermission('announcement:manage'), listAnnouncements)
+router.get('/announcements/stats', requirePermission('announcement:manage'), getAnnouncementStats)
+router.post('/announcements', requirePermission('announcement:manage'), createAnnouncement)
+router.patch('/announcements/:id', requirePermission('announcement:manage'), updateAnnouncement)
+router.delete('/announcements/:id', requirePermission('announcement:manage'), deleteAnnouncement)
 
 export default router

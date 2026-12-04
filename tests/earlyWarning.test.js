@@ -5,6 +5,7 @@ const mockSave = vi.fn().mockResolvedValue(true)
 const mockFindOne = vi.fn().mockResolvedValue(null)
 
 // Mock db connection
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/config/db.js', () => ({
   default: vi.fn().mockImplementation(() => Promise.resolve())
 }))
@@ -16,6 +17,14 @@ vi.mock('../src/utils/sendEmail.js', () => ({
 
 vi.mock('../src/services/notification.service.js', () => ({
   createManyNotifications: vi.fn().mockResolvedValue([])
+}))
+
+// Every scanned student has one active parent link; the parent document itself
+// comes from the User.find mock in each test.
+vi.mock('../src/models/ParentStudentLink.js', () => ({
+  default: {
+    find: vi.fn(() => ({ select() { return this }, lean: async () => [{ parent: 'linked_parent' }] })),
+  },
 }))
 
 // Mock models

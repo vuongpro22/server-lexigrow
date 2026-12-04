@@ -1,12 +1,18 @@
+import mongoose from 'mongoose'
 import User from '../models/User.js'
+import Role from '../models/Role.js'
+import UserRole from '../models/UserRole.js'
+import { getActiveParentIds } from './parentLink.service.js'
 import Essay from '../models/Essay.js'
 import AIAnalysis from '../models/AIAnalysis.js'
 import Vocabulary from '../models/Vocabulary.js'
 import Alert from '../models/Alert.js'
 import Class from '../models/Class.js'
+import { studentClassFilter } from './enrollment.service.js'
 import Assignment from '../models/Assignment.js'
 import sendEmail from '../utils/sendEmail.js'
 import { createManyNotifications } from './notification.service.js'
+import { userIdsWithGrantedRole } from './rbac.service.js'
 
 const ONE_DAY_MS = 24 * 60 * 60 * 1000
 const SCAN_BATCH_SIZE = 10
@@ -16,6 +22,18 @@ const MIN_OVERALL_SCORE_TOTAL_DROP = 1
  * Apply `.limit()` + `.lean()` when the query builder supports it, otherwise
  * return the query/promise unchanged (keeps unit-test doubles working).
  */
+const loadLinkedParents = async (studentId) => {
+  const parentIds = (await getActiveParentIds(studentId)).slice(0, 20)
+  if (parentIds.length === 0) return []
+  const grantedIds = await userIdsWithGrantedRole(['parent'])
+  const grantedSet = new Set(grantedIds.map(String))
+  const grantedMatches = parentIds.filter(id => grantedSet.has(String(id)))
+  const filter = grantedMatches.length > 0
+    ? { _id: { $in: parentIds }, $or: [{ role: 'parent' }, { _id: { $in: grantedMatches } }] }
+    : { _id: { $in: parentIds }, role: 'parent' }
+  return finalizeQuery(User.find(filter), 20)
+}
+
 const finalizeQuery = (query, limit) => {
   if (query && typeof query.lean === 'function') {
     const bounded = typeof query.limit === 'function' ? query.limit(limit) : query
@@ -155,7 +173,7 @@ export const checkOverallScoreDecline = async (studentId) => {
  */
 export const checkMissedAssignmentDeadlines = async (studentId, now = new Date()) => {
   const scanWindowStart = new Date(now.getTime() - 7 * ONE_DAY_MS)
-  const classes = await Class.find({ students: studentId, status: 'active' })
+  const classes = await Class.find(await studentClassFilter(studentId, { status: 'active' }))
     .select('_id')
     .lean()
 
@@ -189,10 +207,32 @@ export const checkMissedAssignmentDeadlines = async (studentId, now = new Date()
   }
 }
 
+const scanStudentBatch = async (students, summary) => {
+  if (!students || students.length === 0) return
+  summary.scanned += students.length
+
+  for (let offset = 0; offset < students.length; offset += SCAN_BATCH_SIZE) {
+    const batch = students.slice(offset, offset + SCAN_BATCH_SIZE)
+    const results = await Promise.allSettled(batch.map(scanStudent))
+
+    results.forEach((result, index) => {
+      if (result.status === 'fulfilled') {
+        summary.created += result.value
+      } else {
+        summary.failed++
+        summary.failures.push({
+          studentId: batch[index]._id.toString(),
+          error: result.reason?.message || 'Unknown scan error',
+        })
+      }
+    })
+  }
+}
+
 /**
  * Run automatic early warning scan for all students in the system
  */
-export const runEarlyWarningScan = async () => {
+export const runEarlyWarningScan = async ({ batchSize = 100 } = {}) => {
   const startedAt = new Date()
   const summary = {
     startedAt: startedAt.toISOString(),
@@ -203,7 +243,44 @@ export const runEarlyWarningScan = async () => {
     failures: [],
   }
 
-  const batchSize = 100
+  const effectiveBatchSize = Math.max(1, Number(batchSize) || 100)
+
+  // When connected to MongoDB, keyset-paginate directly over UserRole rows for
+  // the `student` role (both `primary` and `grant` assignments). Because
+  // UserRole enforces a unique `(user, role)` index, each student is visited
+  // once in bounded O(batchSize) memory without materializing an unbounded
+  // `$in` array of grant IDs.
+  if (mongoose.connection.readyState === 1) {
+    const studentRole = await Role.findOne({ code: 'student' }).select('_id').lean()
+    if (studentRole) {
+      let lastUserRoleId = null
+      while (true) {
+        const roleFilter = lastUserRoleId
+          ? { role: studentRole._id, _id: { $gt: lastUserRoleId } }
+          : { role: studentRole._id }
+        const roleRows = await UserRole.find(roleFilter)
+          .sort({ _id: 1 })
+          .limit(effectiveBatchSize)
+          .select('_id user')
+          .lean()
+        if (!roleRows.length) break
+        lastUserRoleId = roleRows[roleRows.length - 1]._id
+
+        const batchUserIds = roleRows.map(row => row.user)
+        const students = await User.find({
+          _id: { $in: batchUserIds },
+          accountStatus: 'active',
+        }).lean()
+        await scanStudentBatch(students, summary)
+
+        if (roleRows.length < effectiveBatchSize) break
+      }
+    }
+
+    summary.finishedAt = new Date().toISOString()
+    return summary
+  }
+
   let page = 0
   let hasMore = true
 
@@ -212,35 +289,18 @@ export const runEarlyWarningScan = async () => {
     const isMongooseQuery = rawQuery && typeof rawQuery.skip === 'function'
 
     const students = isMongooseQuery
-      ? await rawQuery.skip(page * batchSize).limit(batchSize).lean()
-      : await finalizeQuery(rawQuery, batchSize)
+      ? await rawQuery.skip(page * effectiveBatchSize).limit(effectiveBatchSize).lean()
+      : await finalizeQuery(rawQuery, effectiveBatchSize)
 
     if (!students || students.length === 0) {
       hasMore = false
       break
     }
 
-    summary.scanned += students.length
-
-    for (let offset = 0; offset < students.length; offset += SCAN_BATCH_SIZE) {
-      const batch = students.slice(offset, offset + SCAN_BATCH_SIZE)
-      const results = await Promise.allSettled(batch.map(scanStudent))
-
-      results.forEach((result, index) => {
-        if (result.status === 'fulfilled') {
-          summary.created += result.value
-        } else {
-          summary.failed++
-          summary.failures.push({
-            studentId: batch[index]._id.toString(),
-            error: result.reason?.message || 'Unknown scan error',
-          })
-        }
-      })
-    }
+    await scanStudentBatch(students, summary)
 
     // If query is not a chained Mongoose query (e.g. unit test mock) or returned fewer than batchSize
-    if (!isMongooseQuery || students.length < batchSize) {
+    if (!isMongooseQuery || students.length < effectiveBatchSize) {
       hasMore = false
     } else {
       page++
@@ -255,7 +315,7 @@ export const runEarlyWarningScan = async () => {
  * Create alert in database and notify parent via email
  */
 export async function createAndNotifyAlert(student, type, metric, detail, { sourceId = '' } = {}) {
-  const classQuery = Class.find({ students: student._id, status: 'active' }).select('_id teacher')
+  const classQuery = Class.find(await studentClassFilter(student._id, { status: 'active' })).select('_id teacher')
   const orderedClasses = typeof classQuery?.sort === 'function'
     ? classQuery.sort({ createdAt: 1, _id: 1 })
     : classQuery
@@ -328,7 +388,7 @@ export async function createAndNotifyAlert(student, type, metric, detail, { sour
   // unresolved alert, the parent notification/email was already sent then.
   const parents = hadExistingAlert
     ? []
-    : await finalizeQuery(User.find({ role: 'parent', children: student._id }), 20)
+    : await loadLinkedParents(student._id)
   const notifications = []
 
   for (const { alert, teacher } of createdAlerts) {

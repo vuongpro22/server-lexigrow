@@ -11,6 +11,10 @@ vi.mock('../src/models/User.js', () => ({
   },
 }))
 
+vi.mock('../src/models/ParentStudentLink.js', () => ({
+  default: { find: vi.fn(() => ({ select() { return this }, lean: async () => [] })) },
+}))
+
 vi.mock('../src/models/PendingUser.js', () => ({
   default: {
     findOne: vi.fn(),
@@ -98,6 +102,7 @@ describe('Parent authentication', () => {
     expect(setCookie).toBeDefined()
     expect(setCookie.some(c => c.startsWith('token='))).toBe(true)
     expect(response.body.user.role).toBe('parent')
+    expect(response.body.user.children).toEqual([])
     expect(response.body.user.accountStatus).toBe('active')
   })
 })

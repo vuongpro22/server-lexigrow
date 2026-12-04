@@ -4,7 +4,16 @@ import User from '../models/User.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import { getIO } from '../services/socket.service.js'
+import { userHasRole, userIdsWithGrantedRole } from '../services/rbac.service.js'
 import { canAccessChatRoom, resolveChatRoom } from '../utils/essayAccess.js'
+
+async function getAdminUserIds() {
+  const grantedAdminIds = await userIdsWithGrantedRole(['admin'])
+  const filter = grantedAdminIds.length
+    ? { $or: [{ role: 'admin' }, { _id: { $in: grantedAdminIds } }] }
+    : { role: 'admin' }
+  return User.find(filter).distinct('_id')
+}
 
 /**
  * @desc    Get chat history for a room
@@ -12,7 +21,8 @@ import { canAccessChatRoom, resolveChatRoom } from '../utils/essayAccess.js'
  * @access  Private
  */
 export const getChatHistory = asyncHandler(async (req, res) => {
-  const room = resolveChatRoom(req.user, req.params.room)
+  const isAdmin = await userHasRole(req.user, 'admin')
+  const room = resolveChatRoom(req.user, req.params.room, isAdmin)
   const { limit = 50, before } = req.query
 
   // Object-level authorization: admins may read any room; everyone else only
@@ -31,8 +41,6 @@ export const getChatHistory = asyncHandler(async (req, res) => {
     .sort({ createdAt: -1 })
     .limit(Number(limit))
     .lean()
-
-  const isAdmin = req.user?.role === 'admin'
 
   // Mark messages as read if recipient is current user (or sent by admin in user's private room)
   if (!isAdmin) {
@@ -65,7 +73,7 @@ export const sendMessage = asyncHandler(async (req, res) => {
   }
 
   const senderId = req.user._id
-  const isAdmin = req.user.role === 'admin'
+  const isAdmin = await userHasRole(req.user, 'admin')
 
   // Determine room
   let targetRoom = room || 'support'
@@ -79,7 +87,7 @@ export const sendMessage = asyncHandler(async (req, res) => {
     }
     // For non-admin, only allow sending to admin or to themselves? Usually chat is support.
     // We'll allow user to send to admin via support room, or admin to user.
-    if (!isAdmin && targetUser.role !== 'admin') {
+    if (!isAdmin && !(await userHasRole(targetUser, 'admin'))) {
       throw new ErrorResponse('Bạn chỉ có thể nhắn tin với bộ phận hỗ trợ.', 403)
     }
     recipient = recipientId
@@ -92,7 +100,7 @@ export const sendMessage = asyncHandler(async (req, res) => {
     }
   }
 
-  targetRoom = resolveChatRoom(req.user, targetRoom)
+  targetRoom = resolveChatRoom(req.user, targetRoom, isAdmin)
   // Authorize the resolved room before storing or broadcasting a message.
   if (!(await canAccessChatRoom(req.user, targetRoom))) {
     throw new ErrorResponse('Bạn không có quyền gửi tin nhắn vào phòng này.', 403)
@@ -135,7 +143,7 @@ export const sendMessage = asyncHandler(async (req, res) => {
  * @access  Private (Admin only)
  */
 export const getChatRooms = asyncHandler(async (req, res) => {
-  if (req.user.role !== 'admin') {
+  if (!(await userHasRole(req.user, 'admin'))) {
     throw new ErrorResponse('Chỉ admin mới có quyền xem danh sách phòng chat.', 403)
   }
 
@@ -147,7 +155,7 @@ export const getChatRooms = asyncHandler(async (req, res) => {
   const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 200))
 
   // Aggregate room rows once; keep the sidebar capped but calculate global stats before that cap.
-  const adminIds = await User.find({ role: 'admin' }).distinct('_id')
+  const adminIds = await getAdminUserIds()
   const [result = { rooms: [], stats: [] }] = await ChatMessage.aggregate([
     {
       $group: {
@@ -223,7 +231,8 @@ export const getChatRooms = asyncHandler(async (req, res) => {
  * @access  Private (Admin or room owner)
  */
 export const markRoomRead = asyncHandler(async (req, res) => {
-  const room = resolveChatRoom(req.user, req.params.room)
+  const isAdmin = await userHasRole(req.user, 'admin')
+  const room = resolveChatRoom(req.user, req.params.room, isAdmin)
 
   // Object-level authorization: admins may mark any room read; users only
   // rooms they are allowed to access.
@@ -231,9 +240,9 @@ export const markRoomRead = asyncHandler(async (req, res) => {
     throw new ErrorResponse('Bạn không có quyền đánh dấu đọc cho phòng này.', 403)
   }
 
-  const adminIds = req.user.role === 'admin' ? await User.find({ role: 'admin' }).distinct('_id') : []
+  const adminIds = isAdmin ? await getAdminUserIds() : []
   const result = await ChatMessage.updateMany(
-    { room, isRead: false, sender: req.user.role === 'admin' ? { $nin: adminIds } : { $ne: req.user._id } },
+    { room, isRead: false, sender: isAdmin ? { $nin: adminIds } : { $ne: req.user._id } },
     { $set: { isRead: true, readAt: new Date() } }
   )
 

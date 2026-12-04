@@ -1,5 +1,6 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Essay.js', () => ({ default: { updateMany: vi.fn().mockResolvedValue({ modifiedCount: 0 }) } }))
 
 vi.mock('../src/services/adminMutationLock.service.js', () => ({ withAdminMutationLock: operation => operation() }))
@@ -110,7 +111,10 @@ vi.mock('../src/services/socket.service.js', () => ({
 }))
 
 vi.mock('../src/models/ParentStudentLink.js', () => ({
-  default: { updateMany: vi.fn().mockResolvedValue({ modifiedCount: 0 }) },
+  default: {
+    updateMany: vi.fn().mockResolvedValue({ modifiedCount: 0 }),
+    find: vi.fn(() => ({ select() { return this }, lean: async () => [] })),
+  },
 }))
 
 vi.mock('../src/models/Subscription.js', () => ({
@@ -122,12 +126,14 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = { _id: 'admin_1', role: 'admin', name: 'Mock Admin' }
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
   optionalAuth: (req, res, next) => next(),
 }))
 
 import request from 'supertest'
 import app from '../src/index.js'
+import { enrollmentRows, resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 
 // Swapped per test; the chain resolves to this.
 let findDocs = []
@@ -219,6 +225,9 @@ describe('DELETE /api/admin/users/:id class archiving', () => {
   })
 
   it('does not archive classes when a student is deleted', async () => {
+    resetEnrollments()
+    seedEnrollments('class_a', ['student_1'])
+    seedEnrollments('class_b', ['student_1'], 'pending')
     mocks.userFindById.mockResolvedValue(makeUser({ _id: 'student_1', role: 'student' }))
 
     await request(app).delete('/api/admin/users/student_1').expect(200)
@@ -227,11 +236,8 @@ describe('DELETE /api/admin/users/:id class archiving', () => {
       ([, update]) => update && update.$set && update.$set.status === 'archived'
     )
     expect(archiveCall).toBeUndefined()
-    // The roster cleanup still happens.
-    expect(mocks.classUpdateMany).toHaveBeenCalledWith(
-      { $or: [{ students: 'student_1' }, { pendingStudents: 'student_1' }] },
-      { $pull: { students: 'student_1', pendingStudents: 'student_1' } }
-    )
+    // The roster cleanup still happens: memberships and requests are withdrawn.
+    expect(enrollmentRows({ student: 'student_1' }).map(row => row.status)).toEqual(['removed', 'removed'])
   })
 
   it('does not archive classes when a parent is deleted', async () => {

@@ -2,6 +2,7 @@ import AuditLog from '../models/AuditLog.js'
 import User from '../models/User.js'
 import Essay from '../models/Essay.js'
 import Class from '../models/Class.js'
+import { enroll } from '../services/enrollment.service.js'
 import AIAnalysis from '../models/AIAnalysis.js'
 import Config from '../models/Config.js'
 import AILog from '../models/AILog.js'
@@ -12,6 +13,7 @@ import { encryptSecret } from '../utils/secretCrypto.js'
 import { estimateCost } from '../services/aiGateway.service.js'
 import { forceReleaseAdminMutationLock } from '../services/adminMutationLock.service.js'
 import { logAction } from '../utils/auditLogger.js'
+import { isKnownStandaloneTopology, isStandaloneTransactionError } from '../utils/mongoTransaction.js'
 import { randomBytes } from 'node:crypto'
 import mongoose from 'mongoose'
 
@@ -282,8 +284,8 @@ export const seedMockData = asyncHandler(async (req, res) => {
       description: 'Lớp luyện thi IELTS cấp tốc',
       schedule: 'T2/T4/T6 19:30',
       teacher: teacher._id,
-      students: [student._id]
     })
+    await enroll(cls._id, student._id, { approvedBy: teacher._id })
   }
 
   // 4. Create historical essays & AI analysis records
@@ -560,14 +562,13 @@ export const updateConfigs = asyncHandler(async (req, res) => {
   }
 
   let savedTransactionally = false
-  if (changes.length > 1 && mongoose.connection.readyState === 1) {
+  if (changes.length > 1 && mongoose.connection.readyState === 1 && !isKnownStandaloneTopology()) {
     const session = await mongoose.startSession()
     try {
       await session.withTransaction(() => saveChanges(session))
       savedTransactionally = true
     } catch (error) {
-      const unsupported = error.code === 20 || /Transaction numbers are only allowed|Transaction is not supported/.test(error.message || '')
-      if (!unsupported) throw error
+      if (!isStandaloneTransactionError(error)) throw error
     } finally {
       await session.endSession()
     }

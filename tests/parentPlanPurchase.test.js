@@ -23,6 +23,7 @@ vi.mock('../src/models/PaymentTransaction.js', () => ({
 vi.mock('../src/models/Class.js', () => ({ default: { find: vi.fn() } }))
 vi.mock('../src/services/payos.service.js', () => ({
   createPayOSPaymentLink: vi.fn(),
+  getPayOSPaymentInfo: vi.fn(),
   verifyPayOSWebhookData: vi.fn(),
 }))
 vi.mock('../src/services/tier.service.js', () => ({ getUserEffectiveTier: vi.fn() }))
@@ -115,6 +116,48 @@ describe('Parent purchases a plan for a linked child', () => {
     expect(next).toHaveBeenCalledOnce()
     expect(next.mock.calls[0][0].statusCode).toBe(400)
     expect(PaymentTransaction.create).not.toHaveBeenCalled()
+  })
+
+  it('rejects a non-string plan slug before querying plans', async () => {
+    const next = vi.fn()
+
+    await createPayment(request({ planSlug: { $ne: null }, studentId: child._id }), response(), next)
+
+    expect(next).toHaveBeenCalledOnce()
+    expect(next.mock.calls[0][0].statusCode).toBe(400)
+    expect(SubscriptionPlan.findOne).not.toHaveBeenCalled()
+    expect(PaymentTransaction.create).not.toHaveBeenCalled()
+  })
+
+  it('rejects a student sending a studentId for another pupil', async () => {
+    const student = { ...child, _id: '507f1f77bcf86cd799439012' }
+    const next = vi.fn()
+
+    await createPayment(
+      { user: student, params: {}, body: { planSlug: 'student-plus', studentId: child._id } },
+      response(),
+      next,
+    )
+
+    expect(next).toHaveBeenCalledOnce()
+    expect(next.mock.calls[0][0].statusCode).toBe(403)
+    expect(PaymentTransaction.create).not.toHaveBeenCalled()
+  })
+
+  it('rounds decimal plan prices to the amount sent to PayOS', async () => {
+    SubscriptionPlan.findOne.mockResolvedValue({ ...plan, monthlyPrice: 59000.6 })
+    const res = response()
+    const next = vi.fn()
+
+    await createPayment(request({
+      planSlug: 'student-plus',
+      billingCycle: 'monthly',
+      studentId: child._id,
+    }), res, next)
+
+    expect(next).not.toHaveBeenCalled()
+    expect(PaymentTransaction.create).toHaveBeenCalledWith(expect.objectContaining({ amount: 59001 }))
+    expect(createPayOSPaymentLink).toHaveBeenCalledWith(expect.objectContaining({ amount: 59001 }))
   })
 
   it('rejects a child without an active parent link', async () => {

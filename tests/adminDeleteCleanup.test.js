@@ -59,8 +59,6 @@ beforeEach(async () => {
     student: student._id,
     relationship: 'mother',
   })
-  await User.updateOne({ _id: parent._id }, { $addToSet: { children: student._id } })
-  await User.updateOne({ _id: student._id }, { $addToSet: { parents: parent._id } })
 
   token = jwt.sign({ id: admin._id }, process.env.JWT_SECRET)
 })
@@ -148,12 +146,9 @@ describe('admin delete user cleans parent-student links', () => {
     await asAdmin(request(app).delete(`/api/admin/users/${parent._id}`)).expect(200)
 
     const deletedParent = await User.findById(parent._id)
-    const refreshedStudent = await User.findById(student._id)
     const link = await ParentStudentLink.findOne({ parent: parent._id, student: student._id })
 
     expect(deletedParent.accountStatus).toBe('deleted')
-    expect(deletedParent.children).toHaveLength(0)
-    expect(refreshedStudent.parents.map(String)).not.toContain(String(parent._id))
     expect(link.status).toBe('revoked')
     expect(await Notification.countDocuments({ relatedUser: parent._id })).toBe(0)
   })
@@ -175,12 +170,9 @@ describe('admin delete user cleans parent-student links', () => {
     await asAdmin(request(app).delete(`/api/admin/users/${student._id}`)).expect(200)
 
     const deletedStudent = await User.findById(student._id)
-    const refreshedParent = await User.findById(parent._id)
     const link = await ParentStudentLink.findOne({ parent: parent._id, student: student._id })
 
     expect(deletedStudent.accountStatus).toBe('deleted')
-    expect(deletedStudent.parents).toHaveLength(0)
-    expect(refreshedParent.children.map(String)).not.toContain(String(student._id))
     expect(link.status).toBe('revoked')
     expect(await ChildLinkCode.countDocuments({ student: student._id })).toBe(0)
     expect(await Notification.countDocuments({ relatedUser: student._id })).toBe(0)

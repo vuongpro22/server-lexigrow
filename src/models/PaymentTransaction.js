@@ -52,6 +52,12 @@ const paymentTransactionSchema = new mongoose.Schema(
       required: true,
       min: 0,
     },
+    // PayOS settles in VND. Kept explicit so reconciliation can reject a
+    // provider response in another currency instead of comparing bare numbers.
+    currency: {
+      type: String,
+      default: 'VND',
+    },
     status: {
       type: String,
       enum: ['PENDING', 'ACTIVATING', 'PAID', 'CANCELLED', 'EXPIRED'],
@@ -75,6 +81,25 @@ const paymentTransactionSchema = new mongoose.Schema(
     },
     webhookData: {
       type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    webhookReceivedAt: {
+      type: Date,
+      default: null,
+    },
+    // Which path first activated the paid order. Late webhook deliveries keep
+    // their payload in webhookData without re-activating the subscription.
+    activationSource: {
+      type: String,
+      enum: ['WEBHOOK', 'RECONCILE'],
+      default: null,
+    },
+    reconcileData: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    reconciledAt: {
+      type: Date,
       default: null,
     },
     reconcileAttempts: {

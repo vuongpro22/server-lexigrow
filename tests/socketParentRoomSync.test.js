@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   essayIds: [],
 }))
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/User.js', () => ({
   default: {
     findById: vi.fn(() => ({

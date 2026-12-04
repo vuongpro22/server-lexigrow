@@ -4,6 +4,7 @@ import LearningSet from '../models/LearningSet.js'
 import LearningSession from '../models/LearningSession.js'
 import EssayRevision from '../models/EssayRevision.js'
 import Class from '../models/Class.js'
+import { getActiveStudentIds } from '../services/enrollment.service.js'
 import Essay from '../models/Essay.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import { masteredPipeline } from '../services/wordEvidence.service.js'
@@ -231,7 +232,7 @@ export const getLexicalErrors = asyncHandler(async (req, res) => {
     page = integer(req.query.page, 1, 1, 100000)
   // Aggregate through essays so only work belonging to this class is visible.
   const rows = await Essay.aggregate([
-    { $match: { class: classId, student: { $in: cls.students } } },
+    { $match: { class: classId, student: { $in: await getActiveStudentIds(cls._id) } } },
     {
       $lookup: {
         from: EssayRevision.collection.name,

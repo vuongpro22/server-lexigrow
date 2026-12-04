@@ -1,10 +1,10 @@
 import { Router } from 'express'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import { getGamificationSummary } from '../services/gamification.service.js'
 
 const router = Router()
-router.use(protect, authorize('student'))
+router.use(protect, requirePermission('vocab:practice'))
 
 router.get(
   '/summary',

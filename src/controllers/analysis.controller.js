@@ -2,6 +2,7 @@ import AIAnalysis from '../models/AIAnalysis.js'
 import { createHash } from 'node:crypto'
 import Essay from '../models/Essay.js'
 import Class from '../models/Class.js'
+import { findActiveClassForStudent, isEnrolled } from '../services/enrollment.service.js'
 import SystemPrompt from '../models/SystemPrompt.js'
 import {
   getEssayContentHash,
@@ -11,9 +12,11 @@ import {
 import { awardEssayXp } from '../services/learningXp.service.js'
 import { reserveDailyEssayQuota, settleDailyEssayQuota } from '../services/aiQuota.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
+import { assertEnglishEssay } from '../utils/englishLanguageGuard.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import ParentStudentLink from '../models/ParentStudentLink.js'
 import { resolveEssayClassId } from '../utils/essayAccess.js'
+import { userHasRole } from '../services/rbac.service.js'
 import { dayKey, resolveAnalysisLanguage } from '../utils/learning.js'
 
 async function authorizedEssay(req, writing = false) {
@@ -24,11 +27,11 @@ async function authorizedEssay(req, writing = false) {
     if (err.statusCode) throw err
   }
   if (!essay) return null
-  let allowed = !req.user || req.user.role === 'admin'
-  if (req.user?.role === 'student') {
+  let allowed = !req.user || await userHasRole(req.user, 'admin')
+  if (!allowed && await userHasRole(req.user, 'student')) {
     allowed = !essay.student || String(essay.student) === String(req.user._id)
   }
-  if (req.user?.role === 'teacher') {
+  if (!allowed && await userHasRole(req.user, 'teacher')) {
     const classId = await resolveEssayClassId(essay)
     if (!classId) {
       allowed = false
@@ -36,15 +39,14 @@ async function authorizedEssay(req, writing = false) {
       const cls = await Class.findOne({
         _id: classId,
         teacher: req.user._id,
-        students: essay.student,
         // Archived classes are read-only history: teachers may read the saved
         // analysis, but starting a new analysis (writing=true) is still blocked.
         status: writing ? 'active' : { $in: ['active', 'archived'] },
       })
-      allowed = Boolean(cls)
+      allowed = Boolean(cls) && await isEnrolled(classId, essay.student)
     }
   }
-  if (req.user?.role === 'parent' && !writing) {
+  if (!allowed && !writing && await userHasRole(req.user, 'parent')) {
     allowed = essay.status !== 'draft'
       && Boolean(await ParentStudentLink.findOne({ parent: req.user._id, student: essay.student, status: 'active' }))
   }
@@ -152,7 +154,7 @@ export const reanalyze = asyncHandler(async (req, res) => {
       if (cls) teacherId = cls.teacher
     }
     if (!teacherId) {
-      const cls = await Class.findOne({ students: essay.student, status: 'active' }).select('teacher').sort({ updatedAt: -1 })
+      const cls = await findActiveClassForStudent(essay.student)
       if (cls) teacherId = cls.teacher
     }
     if (teacherId) {
@@ -165,6 +167,8 @@ export const reanalyze = asyncHandler(async (req, res) => {
   } catch (promptErr) {
     console.error('[Reanalyze] Error loading custom prompt (falling back to default):', promptErr.message)
   }
+
+  assertEnglishEssay(essay.content)
 
   const outputLanguage = resolveAnalysisLanguage(req.body?.language)
   const promptFingerprint = customPrompt
@@ -243,14 +247,24 @@ export const reanalyze = asyncHandler(async (req, res) => {
  * @route   POST /api/analysis/translate
  * @access  Private
  */
+const MAX_TRANSLATE_TEXT_LENGTH = 1000
+
 export const translateText = asyncHandler(async (req, res) => {
   const { text } = req.body
 
-  if (!text) {
+  if (typeof text !== 'string' || !text.trim()) {
     throw new ErrorResponse('Please provide text to translate', 400)
   }
 
-  const translation = await translateTextToVietnamese(text)
+  const trimmedText = text.trim()
+  if (trimmedText.length > MAX_TRANSLATE_TEXT_LENGTH) {
+    throw new ErrorResponse(
+      `Text to translate must not exceed ${MAX_TRANSLATE_TEXT_LENGTH} characters`,
+      400
+    )
+  }
+
+  const translation = await translateTextToVietnamese(trimmedText)
   res.status(200).json({ success: true, translation })
 })
 

@@ -3,8 +3,10 @@ import ManualFeedback from '../src/models/ManualFeedback.js'
 import Essay from '../src/models/Essay.js'
 import AIAnalysis from '../src/models/AIAnalysis.js'
 import Class from '../src/models/Class.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 import { createFeedback, updateFeedback, submitFeedback } from '../src/controllers/feedback.controller.js'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/ManualFeedback.js', () => ({ default: { findOne: vi.fn(), create: vi.fn() } }))
 vi.mock('../src/models/Essay.js', () => ({ default: { findById: vi.fn(), findByIdAndUpdate: vi.fn() } }))
 vi.mock('../src/models/AIAnalysis.js', () => ({ default: Object.assign(vi.fn(), { findOne: vi.fn() }) }))
@@ -35,6 +37,8 @@ async function run(handler, req) {
 describe('TEACH-01 teacher feedback object-level authorization', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetEnrollments()
+    seedEnrollments('class1', ['student1'])
     Class.findOne.mockReturnValue(classQuery(null))
     AIAnalysis.findOne.mockResolvedValue(null)
     Essay.findById.mockResolvedValue({
@@ -67,7 +71,6 @@ describe('TEACH-01 teacher feedback object-level authorization', () => {
     expect(Class.findOne).toHaveBeenCalledWith({
       _id: 'class1',
       teacher: 'teacher1',
-      students: 'student1',
     })
   })
 

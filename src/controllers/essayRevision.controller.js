@@ -4,6 +4,7 @@ import EssayRevision from '../models/EssayRevision.js'
 import LearningSession from '../models/LearningSession.js'
 import Assignment from '../models/Assignment.js'
 import Class from '../models/Class.js'
+import { findActiveClassForStudent, isEnrolled } from '../services/enrollment.service.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import { fail, objectId, text, hash, requestKey } from '../utils/learning.js'
 import { transactIntent, runLearningTransaction } from '../services/learningTransaction.service.js'
@@ -18,6 +19,7 @@ import SystemPrompt from '../models/SystemPrompt.js'
 import { processEssayAnalysis } from '../services/ai.service.js'
 import { reserveDailyEssayQuota, settleDailyEssayQuota, ensureDailyEssayQuotaBucket } from '../services/aiQuota.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
+import { assertEnglishEssay } from '../utils/englishLanguageGuard.js'
 
 const writingContent = (body) => {
   const content = text(body.content, 'content', 10000)
@@ -26,6 +28,7 @@ const writingContent = (body) => {
   if (/<[^>]*>/.test(content)) fail('Submit plain text, not HTML')
   const wordCount = content.split(/\s+/).length
   if (wordCount < 10) fail('Writing must contain at least 10 words')
+  assertEnglishEssay(content)
   return { content, wordCount }
 }
 
@@ -74,13 +77,13 @@ async function prepareRevision(req) {
       if (session.assignment) {
         const assignment = await Assignment.findOne({ _id: session.assignment, status: 'active' }).session(tx)
         if (!assignment || assignment.dueDate < new Date()) fail('Assignment unavailable', 409)
-        const cls = await Class.findOne({ _id: assignment.classId, students: req.user._id, status: 'active' }).session(tx)
-        if (!cls) fail('Assignment unavailable', 404)
+        const cls = await Class.findOne({ _id: assignment.classId, status: 'active' }).session(tx)
+        if (!cls || !(await isEnrolled(cls._id, req.user._id, { session: tx }))) fail('Assignment unavailable', 404)
         classId = cls._id
       }
       const [created] = await Essay.create([{
         student: req.user._id,
-        title: session.learningSetSlug + ' practice',
+        title: `${session.learningSetSlug || (session.theme && session.theme !== 'Adaptive' ? session.theme : 'Adaptive')} practice`,
         theme: session.theme,
         assignment: session.assignment,
         class: classId,
@@ -217,7 +220,7 @@ async function startRevisionEssayAnalysis(revisionId, studentId, language, quota
       if (cls) teacherId = cls.teacher
     }
     if (!teacherId) {
-      const cls = await Class.findOne({ students: studentId, status: 'active' }).select('teacher').sort({ updatedAt: -1 })
+      const cls = await findActiveClassForStudent(studentId)
       if (cls) teacherId = cls.teacher
     }
     if (teacherId) {

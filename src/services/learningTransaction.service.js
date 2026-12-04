@@ -1,18 +1,14 @@
 import mongoose from 'mongoose'
 import LearningOperation from '../models/LearningOperation.js'
 import { hash, fail } from '../utils/learning.js'
-const standaloneTransactionError = (err) => err?.code === 20 || (
-  typeof err?.message === 'string' && (
-    err.message.includes('Transaction numbers are only allowed on a replica set') ||
-    err.message.includes('does not support retryable writes') ||
-    err.message.includes('Transaction is not supported')
-  )
-)
+import { isKnownStandaloneTopology, isStandaloneTransactionError } from '../utils/mongoTransaction.js'
+
 export async function runLearningTransaction(work) {
+  if (isKnownStandaloneTopology()) return work(null)
   try {
     return await mongoose.connection.transaction(work)
   } catch (err) {
-    if (!standaloneTransactionError(err)) throw err
+    if (!isStandaloneTransactionError(err)) throw err
     return work(null)
   }
 }
@@ -32,6 +28,32 @@ export async function transactIntent(student, scope, key, payload, work, { befor
   }
   if (beforeCreate) await beforeCreate()
 
+  const runSequential = async () => {
+    const committed = await LearningOperation.findOne(query).lean()
+    if (committed) {
+      return replay(committed, fingerprint)
+    }
+
+    const [op] = await LearningOperation.create([{ ...query, fingerprint }])
+    const data = await work(null) // work() receives null tx, must handle it
+    op.result = JSON.parse(JSON.stringify(data))
+    await op.save()
+    return { result: op.result, replayed: false }
+  }
+
+  if (isKnownStandaloneTopology()) {
+    try {
+      return await runSequential()
+    } catch (err) {
+      if (err.code === 11000) {
+        const committed = await LearningOperation.findOne(query).lean()
+        if (!committed) throw err
+        return replay(committed, fingerprint)
+      }
+      throw err
+    }
+  }
+
   // Try transaction first; fallback to sequential if MongoDB doesn't support it.
   try {
     const result = await mongoose.connection.transaction(async (tx) => {
@@ -50,25 +72,13 @@ export async function transactIntent(student, scope, key, payload, work, { befor
     return result
   } catch (err) {
     // Fallback for standalone MongoDB: run sequentially (no atomicity but works for dev)
-    if (standaloneTransactionError(err)) {
+    if (isStandaloneTransactionError(err)) {
       console.warn(
         `⚠️ [transactIntent] MongoDB transaction not supported (standalone mode). ` +
         `Falling back to sequential execution for ${scope}:${key}. ` +
         `For production, use a replica set.`
       )
-
-      // Check again for race condition (idempotency)
-      const committed = await LearningOperation.findOne(query).lean()
-      if (committed) {
-        return replay(committed, fingerprint)
-      }
-
-      // Create operation without transaction
-      const [op] = await LearningOperation.create([{ ...query, fingerprint }])
-      const data = await work(null) // work() receives null tx, must handle it
-      op.result = JSON.parse(JSON.stringify(data))
-      await op.save()
-      return { result: op.result, replayed: false }
+      return runSequential()
     }
 
     // Duplicate key: another process already created it

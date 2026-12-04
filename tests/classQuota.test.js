@@ -8,6 +8,7 @@ import Alert from '../src/models/Alert.js'
 import { assertClassCapacity } from '../src/services/classQuota.service.js'
 import { createClass, updateClass, deleteClass } from '../src/controllers/class.controller.js'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Class.js', () => ({ default: {
   countDocuments: vi.fn(), findOne: vi.fn(), create: vi.fn(), findById: vi.fn(),
 } }))

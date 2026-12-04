@@ -1,6 +1,8 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest'
+import { resetEnrollments, seedEnrollments } from '../helpers/fakeEnrollment.js'
 import { createMockContext } from './testHelper.js'
 
+vi.mock('../../src/models/Enrollment.js', async () => (await import('../helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../../src/config/db.js', () => ({
   default: vi.fn().mockImplementation(() => Promise.resolve())
 }))
@@ -35,6 +37,7 @@ import { createEssay } from '../../src/controllers/essay.controller.js'
 describe('F50: Create Essay (createEssay)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetEnrollments()
   })
 
   it('UTCID01 (N): should create a new essay draft successfully for free topic', async () => {
@@ -67,10 +70,10 @@ describe('F50: Create Essay (createEssay)', () => {
       dueDate: new Date(Date.now() + 86400000),
       classId: 'class_active',
     })
+    seedEnrollments('class_active', ['student_1'])
     Class.findById.mockResolvedValue({
       _id: 'class_active',
       status: 'active',
-      students: ['student_1'],
     })
     const mockCreatedEssay = {
       _id: 'essay_50_2',
@@ -155,10 +158,10 @@ describe('F50: Create Essay (createEssay)', () => {
       dueDate: new Date(Date.now() + 86400000),
       classId: 'class_other',
     })
+    seedEnrollments('class_other', ['student_other_99'])
     Class.findById.mockResolvedValue({
       _id: 'class_other',
       status: 'active',
-      students: ['student_other_99'],
     })
 
     const { req, res, next } = createMockContext({
@@ -181,10 +184,10 @@ describe('F50: Create Essay (createEssay)', () => {
       dueDate: new Date(Date.now() + 86400000),
       classId: 'class_archived',
     })
+    seedEnrollments('class_archived', ['student_1'])
     Class.findById.mockResolvedValue({
       _id: 'class_archived',
       status: 'archived',
-      students: ['student_1'],
     })
 
     const { req, res, next } = createMockContext({
@@ -206,10 +209,10 @@ describe('F50: Create Essay (createEssay)', () => {
       dueDate: new Date(Date.now() + 86400000),
       classId: 'class_real',
     })
+    seedEnrollments('class_real', ['student_1'])
     Class.findById.mockResolvedValue({
       _id: 'class_real',
       status: 'active',
-      students: ['student_1'],
     })
 
     let capturedArgs

@@ -7,6 +7,7 @@ import ErrorResponse from '../utils/ErrorResponse.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import { logAction } from '../utils/auditLogger.js'
 import { renewalEndDate } from '../utils/subscriptionDates.js'
+import { userHasRole } from '../services/rbac.service.js'
 import { createHash, randomInt } from 'node:crypto'
 
 const MAX_GRANT_DAYS = 3650
@@ -294,7 +295,7 @@ export const adminGrantSubscription = asyncHandler(async (req, res) => {
   if (!plan) throw new ErrorResponse('Gói cước không tồn tại.', 404, 'PLAN_NOT_FOUND')
   if (!plan.isActive) throw new ErrorResponse('Gói cước đã bị ẩn.', 400, 'PLAN_INACTIVE')
   if (plan.tier === 'free') throw new ErrorResponse('Không thể cấp thủ công gói miễn phí.', 400, 'PLAN_FREE')
-  if (plan.targetRole !== user.role) throw new ErrorResponse('Gói cước không phù hợp vai trò người dùng.', 400, 'PLAN_ROLE_MISMATCH')
+  if (!(await userHasRole(user, plan.targetRole))) throw new ErrorResponse('Gói cước không phù hợp vai trò người dùng.', 400, 'PLAN_ROLE_MISMATCH')
 
   const rawIdempotencyKey = String(req.get('Idempotency-Key') || '').trim()
   if (rawIdempotencyKey.length > 200) {

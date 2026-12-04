@@ -1,5 +1,6 @@
 import ErrorResponse from '../utils/ErrorResponse.js'
 import { getUserEffectiveTier } from '../services/tier.service.js'
+import { userHasRole } from '../services/rbac.service.js'
 
 const TIER_RANK = { free: 0, plus: 1, pro: 2, ultra: 3 }
 
@@ -39,8 +40,11 @@ export function requireEntitlement(featureKey) {
 // locked set by requesting its slug directly.
 export async function learningSetLibraryFilter(req) {
   const base = { status: 'published' }
-  if (!req.user || req.user.role === 'admin') {
-    return req.user ? base : { ...base, level: { $in: FREE_LEARNING_SET_LEVELS } }
+  if (!req.user) {
+    return { ...base, level: { $in: FREE_LEARNING_SET_LEVELS } }
+  }
+  if (await userHasRole(req.user, 'admin')) {
+    return base
   }
   const tierInfo = await effectiveTierFor(req)
   if (tierSatisfies(tierInfo?.tier, FEATURE_MIN_TIER.learning_set_library)) return base

@@ -23,6 +23,7 @@ const { state, mockStudents } = vi.hoisted(() => ({
   ],
 }))
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/config/db.js', () => ({
   default: vi.fn().mockResolvedValue(),
 }))
@@ -42,17 +43,15 @@ vi.mock('../src/models/Vocabulary.js', () => ({
 vi.mock('../src/models/User.js', () => ({
   default: {
     findOne: vi.fn().mockResolvedValue(null), // For nickname uniqueness check
+    find: vi.fn(() => ({ select: vi.fn().mockResolvedValue(mockStudents) })),
   },
 }))
 
 vi.mock('../src/models/Class.js', () => ({
   default: {
-    findById: vi.fn().mockReturnValue({
-      populate: vi.fn().mockResolvedValue({
-        _id: 'class_123',
-        teacher: 'teacher_999',
-        students: mockStudents,
-      }),
+    findById: vi.fn().mockResolvedValue({
+      _id: 'class_123',
+      teacher: 'teacher_999',
     }),
   },
 }))
@@ -63,14 +62,18 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = state.user
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
 }))
 
 import app from '../src/index.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 
 describe('Class Leaderboard Privacy Protection', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetEnrollments()
+    seedEnrollments('class_123', mockStudents.map(s => s._id))
     state.user = { _id: 'student_viewer_1', role: 'student' }
   })
 

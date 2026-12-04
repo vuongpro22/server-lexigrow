@@ -2,12 +2,15 @@ import { Server } from 'socket.io'
 import jwt from 'jsonwebtoken'
 import User from '../models/User.js'
 import Class from '../models/Class.js'
+import { studentClassFilter } from './enrollment.service.js'
 import ParentStudentLink from '../models/ParentStudentLink.js'
+import { getActiveChildIds } from './parentLink.service.js'
 import ChatMessage from '../models/ChatMessage.js'
 import Essay from '../models/Essay.js'
 import gameCleanupService from './gameCleanup.service.js'
 import { canAccessEssay, canAccessChatRoom, resolveChatRoom } from '../utils/essayAccess.js'
 import { parseCookies } from '../utils/cookie.js'
+import { getUserRoleCodes, userHasRole } from './rbac.service.js'
 
 let io = null
 
@@ -69,11 +72,12 @@ export const initSocket = (server) => {
   io.on('connection', async (socket) => {
     const userId = socket.user._id.toString()
     const userRole = socket.user.role
-    console.log(`🔌 Socket connected: User ${userId} (${userRole})`)
+    const userRoles = await getUserRoleCodes(socket.user)
+    console.log(`🔌 Socket connected: User ${userId} (${userRoles.join(',') || userRole})`)
 
     socket.use(async (_packet, next) => {
       try {
-        const current = await User.findById(userId).select('accountStatus role passwordVersion children')
+        const current = await User.findById(userId).select('accountStatus role passwordVersion')
         if (!current || current.accountStatus !== 'active' || current.role !== userRole ||
           (current.passwordVersion || 0) !== (socket.user.passwordVersion || 0)) {
           socket.disconnect(true)
@@ -82,9 +86,9 @@ export const initSocket = (server) => {
         // Parent-child links can be revoked while this socket stays open
         // (another tab/device unlinks). Refresh the snapshot used by
         // canAccessEssay / canAccessChatRoom on every packet so a stale
-        // handshake-time children array never grants access.
-        if (userRole === 'parent') {
-          socket.user.children = current.children || []
+        // handshake-time children list never grants access.
+        if (await userHasRole(current, 'parent')) {
+          socket.user.children = await getActiveChildIds(userId)
         }
         next()
       } catch (error) {
@@ -96,30 +100,34 @@ export const initSocket = (server) => {
     socket.join(`user:${userId}`)
     // Chat delivery must not use notification rooms, which parents may share.
     socket.join(`chat:user:${userId}`)
-    if (userRole === 'admin') socket.join('admin_support')
+    if (userRoles.includes('admin')) socket.join('admin_support')
 
-    // Join classes rooms for class-wide notifications
+    // Join classes rooms for class-wide notifications across all roles held (primary + grants)
     try {
-      let classes = []
-      if (userRole === 'teacher') {
-        classes = await Class.find({ teacher: userId })
-      } else if (userRole === 'student') {
-        classes = await Class.find({ students: userId })
-      } else if (userRole === 'parent') {
-        // Parent rooms are derived from active ParentStudentLink rows, not the
-        // denormalised User.children array, so a revoked link cannot rejoin
-        // child rooms after reconnecting with a stale user document.
+      const classIdsToJoin = new Set()
+      if (userRoles.includes('teacher')) {
+        const teacherClasses = await Class.find({ teacher: userId }).select('_id').lean()
+        for (const cls of teacherClasses || []) classIdsToJoin.add(String(cls._id))
+      }
+      if (userRoles.includes('student')) {
+        const studentClasses = await Class.find(await studentClassFilter(userId)).select('_id').lean()
+        for (const cls of studentClasses || []) classIdsToJoin.add(String(cls._id))
+      }
+      if (userRoles.includes('parent')) {
+        // Parent rooms are derived from active ParentStudentLink rows, so a
+        // revoked link cannot rejoin child rooms after reconnecting.
         const links = await ParentStudentLink.find({ parent: userId, status: 'active' })
           .select('student')
           .lean()
         const childrenIds = [...new Set(
-          links.map(link => String(link.student?._id || link.student || '')).filter(Boolean),
+          (links || []).map(link => String(link.student?._id || link.student || '')).filter(Boolean),
         )]
         socket.user.children = childrenIds
         socket.data.linkedChildren = childrenIds
 
         if (childrenIds.length > 0) {
-          classes = await Class.find({ students: { $in: childrenIds } })
+          const childClasses = await Class.find(await studentClassFilter(childrenIds)).select('_id').lean()
+          for (const cls of childClasses || []) classIdsToJoin.add(String(cls._id))
           for (const childId of childrenIds) {
             const childRoom = `user:${childId}`
             socket.join(childRoom)
@@ -128,8 +136,8 @@ export const initSocket = (server) => {
         }
       }
 
-      for (const cls of classes) {
-        const classRoom = `class:${cls._id.toString()}`
+      for (const classId of classIdsToJoin) {
+        const classRoom = `class:${classId}`
         socket.join(classRoom)
         console.log(`🏫 User ${userId} joined class room: ${classRoom}`)
       }
@@ -167,7 +175,7 @@ export const initSocket = (server) => {
         }
 
         const senderId = userId
-        const isAdmin = userRole === 'admin'
+        const isAdmin = await userHasRole(socket.user, 'admin')
 
         let targetRoom = room || 'support'
         let recipient = null
@@ -177,7 +185,7 @@ export const initSocket = (server) => {
           if (!targetUser) {
             return socket.emit('chat_error', { message: 'Người nhận không tồn tại.' })
           }
-          if (!isAdmin && targetUser.role !== 'admin') {
+          if (!isAdmin && !(await userHasRole(targetUser, 'admin'))) {
             return socket.emit('chat_error', { message: 'Bạn chỉ có thể nhắn tin với bộ phận hỗ trợ.' })
           }
           recipient = recipientId
@@ -188,7 +196,7 @@ export const initSocket = (server) => {
             recipient = roomOwnerId
           }
         }
-        targetRoom = resolveChatRoom(socket.user, targetRoom)
+        targetRoom = resolveChatRoom(socket.user, targetRoom, isAdmin)
         // LG-10/LG-11: object-level authorization — never let a client inject
         // messages into a room they do not belong to (class:*, essay:*, user:*).
         if (!(await canAccessChatRoom(socket.user, targetRoom))) {
@@ -226,7 +234,8 @@ export const initSocket = (server) => {
 
     socket.on('join_chat_room', async (room) => {
       try {
-        room = resolveChatRoom(socket.user, room)
+        const isAdmin = await userHasRole(socket.user, 'admin')
+        room = resolveChatRoom(socket.user, room, isAdmin)
         if (!(await canAccessChatRoom(socket.user, room))) {
           socket.emit('error', { message: 'Unauthorized' })
           return
@@ -317,7 +326,7 @@ export const applyParentRoomSync = async (ioServer, parentId, { revokedStudentId
   const allowedChildRooms = new Set(childIds.map(childId => `user:${childId}`))
 
   const classes = childIds.length
-    ? await Class.find({ students: { $in: childIds } }).select('_id').lean()
+    ? await Class.find(await studentClassFilter(childIds)).select('_id').lean()
     : []
   const allowedClassRooms = new Set(classes.map(cls => `class:${cls._id}`))
 

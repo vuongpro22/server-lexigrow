@@ -27,20 +27,12 @@ const classSchema = new mongoose.Schema({
     ref: 'User',
     required: true,
   },
-  students: [{
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'User',
-  }],
   code: {
     type: String,
     unique: true,
     sparse: true,
     trim: true,
   },
-  pendingStudents: [{
-    type: mongoose.Schema.Types.ObjectId,
-    ref: 'User',
-  }],
 }, {
   timestamps: true,
   toJSON: { virtuals: true },
@@ -50,12 +42,8 @@ const classSchema = new mongoose.Schema({
 // Teacher dashboard and admin class list both scope by teacher then status.
 classSchema.index({ teacher: 1, status: 1, createdAt: -1 })
 
-classSchema.index({ students: 1 })
-
-// Virtual for student count
-classSchema.virtual('studentCount').get(function () {
-  return this.students ? this.students.length : 0
-})
+// Membership lives in the Enrollment collection (class n-n student); a class
+// keeps no roster array. Use enrollment.service.js to read or change it.
 
 const Class = mongoose.model('Class', classSchema)
 export default Class

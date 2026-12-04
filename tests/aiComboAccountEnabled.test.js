@@ -19,6 +19,7 @@ vi.mock('../src/models/AIModelCombo.js', () => ({
 vi.mock('../src/utils/auditLogger.js', () => ({ logAction: vi.fn().mockResolvedValue() }))
 vi.mock('../src/middleware/auth.middleware.js', () => ({
   protect: (req, res, next) => { req.user = { _id: 'admin_1', role: 'admin' }; next() },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
   optionalAuth: (req, res, next) => next(),
 }))

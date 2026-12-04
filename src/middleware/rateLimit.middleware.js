@@ -128,3 +128,34 @@ export const payosWebhookLimiter = rateLimit({
     message: 'Quá nhiều yêu cầu webhook. Vui lòng thử lại sau.',
   },
 })
+
+/**
+ * 20 requests / minute / USER — on-demand PayOS reconciliation from the
+ * payment-success page. This endpoint calls PayOS, so it must be bounded even
+ * though the caller can only sync their own orders.
+ */
+export const paymentStatusSyncLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => String(req.user?._id || ipKeyGenerator(req.ip || '127.0.0.1')),
+  message: {
+    success: false,
+    message: 'Quá nhiều yêu cầu kiểm tra thanh toán. Vui lòng thử lại sau ít phút.',
+  },
+})
+
+/**
+ * 10 payment links / 15 minutes / USER — every link calls the PayOS API, and
+ * abandoned PENDING orders still cost a lookup during reconciliation.
+ */
+export const createPaymentLinkLimiter = rateLimit({
+  ...baseOptions,
+  limit: 10,
+  keyGenerator: (req) => String(req.user?._id || ipKeyGenerator(req.ip || '127.0.0.1')),
+  message: {
+    success: false,
+    message: 'Quá nhiều yêu cầu tạo thanh toán. Vui lòng thử lại sau 15 phút.',
+  },
+})

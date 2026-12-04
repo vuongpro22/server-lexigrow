@@ -9,13 +9,13 @@ import {
   exportGlobalVocabularies,
   getGlobalVocabularyStats
 } from '../controllers/globalVocabulary.controller.js'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import { adminLimiter } from '../middleware/rateLimit.middleware.js'
 
 const router = Router()
 
 router.use(protect)
-router.use(authorize('admin'))
+router.use(requirePermission('content:manage'))
 router.use(adminLimiter)
 
 router.route('/')

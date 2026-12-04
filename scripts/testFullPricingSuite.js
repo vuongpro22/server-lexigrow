@@ -12,6 +12,7 @@ import SubscriptionPlan from '../src/models/SubscriptionPlan.js'
 import Subscription from '../src/models/Subscription.js'
 import PaymentTransaction from '../src/models/PaymentTransaction.js'
 import Class from '../src/models/Class.js'
+import { enroll } from '../src/services/enrollment.service.js'
 import { getUserEffectiveTier, checkDailyEssayQuota } from '../src/services/tier.service.js'
 import { createPayOSPaymentLink } from '../src/services/payos.service.js'
 
@@ -195,9 +196,9 @@ async function runTestSuite() {
       testClass = await Class.create({
         name: 'Suite Test Class',
         teacher: teacher._id,
-        students: [student1._id],
         status: 'active'
       })
+      await enroll(testClass._id, student1._id, { approvedBy: teacher._id })
 
       // After enrollment: Student 1 inherits PRO
       const afterTier = await getUserEffectiveTier(student1._id)

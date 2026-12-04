@@ -72,6 +72,7 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = { _id: '507f1f77bcf86cd799439011', role: 'admin' }
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
   optionalAuth: (req, res, next) => next(),
 }))

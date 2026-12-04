@@ -4,6 +4,7 @@ import Vocabulary from '../models/Vocabulary.js'
 import PracticeAttempt from '../models/PracticeAttempt.js'
 import { publicLearning } from '../utils/learning.js'
 import { effectiveMastery, getMasteredWords } from '../services/masteryView.service.js'
+import { userHasRole } from '../services/rbac.service.js'
 
 /**
  * Get learning history for AI recommendation
@@ -107,7 +108,8 @@ export const getLearningHistory = asyncHandler(async (req, res) => {
  */
 export const getRoundCounts = asyncHandler(async (req, res) => {
   const studentId = req.user._id
-  const sessionFilter = req.user.role === 'admin' ? {} : { student: studentId }
+  const isAdminOnly = (await userHasRole(req.user, 'admin')) && !(await userHasRole(req.user, 'student'))
+  const sessionFilter = isAdminOnly ? {} : { student: studentId }
 
   const aggregated = await LearningSession.aggregate([
     {

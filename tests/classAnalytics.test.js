@@ -1,6 +1,7 @@
-import { vi, describe, it, expect } from 'vitest'
+import { vi, describe, it, expect, beforeEach } from 'vitest'
 
 // Mock db connection
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/config/db.js', () => ({
   default: vi.fn().mockImplementation(() => Promise.resolve())
 }))
@@ -36,6 +37,7 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     }
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => {
     next()
   }
@@ -64,14 +66,19 @@ import app from '../src/index.js'
 import Class from '../src/models/Class.js'
 import Essay from '../src/models/Essay.js'
 import AIAnalysis from '../src/models/AIAnalysis.js'
+import { resetEnrollments, rosterOf, seedEnrollments } from './helpers/fakeEnrollment.js'
 
 describe('Class Analytics & Access API', () => {
+  beforeEach(() => {
+    resetEnrollments()
+    seedEnrollments('cccccccccccccccccccccccc', ['student1', 'student2'])
+  })
+
   it('should return 200 and valid statistics structure', async () => {
     // 1. Mock Class.findById
     Class.findById.mockResolvedValue({
       _id: 'cccccccccccccccccccccccc',
       teacher: 'aaaaaaaaaaaaaaaaaaaaaaaa',
-      students: ['student1', 'student2'],
       name: 'Class A'
     })
 
@@ -110,7 +117,6 @@ describe('Class Analytics & Access API', () => {
     Class.findById.mockResolvedValue({
       _id: 'cccccccccccccccccccccccc',
       teacher: 'another_teacher_id',
-      students: [],
       name: 'Class B'
     })
 
@@ -125,7 +131,6 @@ describe('Class Analytics & Access API', () => {
     Class.findById.mockResolvedValue({
       _id: 'cccccccccccccccccccccccc',
       teacher: 'aaaaaaaaaaaaaaaaaaaaaaaa',
-      students: ['student1', 'student2'],
       name: 'Class A'
     })
 
@@ -172,8 +177,6 @@ describe('Class Analytics & Access API', () => {
       _id: 'cccccccccccccccccccccccc',
       name: 'IELTS Basic',
       teacher: 'aaaaaaaaaaaaaaaaaaaaaaaa',
-      students: [],
-      pendingStudents: [],
     })
 
     const res = await request(app)
@@ -183,10 +186,7 @@ describe('Class Analytics & Access API', () => {
 
     expect(res.body.success).toBe(true)
     expect(res.body.message).toContain('Đã gửi yêu cầu vào lớp')
-    expect(Class.updateOne).toHaveBeenCalledWith(
-      { _id: 'cccccccccccccccccccccccc' },
-      { $addToSet: { pendingStudents: 'bbbbbbbbbbbbbbbbbbbbbbbb' } },
-    )
+    expect(rosterOf('cccccccccccccccccccccccc', 'pending')).toEqual(['bbbbbbbbbbbbbbbbbbbbbbbb'])
   })
 
   it('rejects a join request up front when the teacher has no free student slot', async () => {
@@ -199,8 +199,6 @@ describe('Class Analytics & Access API', () => {
       name: 'Free Class',
       teacher: 'aaaaaaaaaaaaaaaaaaaaaaaa',
       status: 'active',
-      students: [],
-      pendingStudents: [],
     })
 
     const res = await request(app)
@@ -209,28 +207,25 @@ describe('Class Analytics & Access API', () => {
       .expect(403)
 
     expect(res.body.code).toBe('CLASS_CAPACITY_REACHED')
-    expect(Class.updateOne).not.toHaveBeenCalled()
+    expect(rosterOf('cccccccccccccccccccccccc', 'pending')).toEqual([])
   })
 
   it('rejects joining an archived class', async () => {
     Class.updateOne.mockClear()
     Class.findOne.mockResolvedValue({
       _id: 'cccccccccccccccccccccccc', name: 'Old', teacher: 'aaaaaaaaaaaaaaaaaaaaaaaa',
-      status: 'archived', students: [], pendingStudents: [],
+      status: 'archived',
     })
     await request(app).post('/api/classes/join').send({ code: 'OLD001' }).expect(400)
-    expect(Class.updateOne).not.toHaveBeenCalled()
+    expect(rosterOf('cccccccccccccccccccccccc', 'pending')).toEqual([])
   })
 
   it('should allow teacher to approve a pending student request', async () => {
-    const mockSave = vi.fn().mockResolvedValue({})
+    seedEnrollments('cccccccccccccccccccccccc', ['bbbbbbbbbbbbbbbbbbbbbbbb'], 'pending')
     Class.findById.mockResolvedValue({
       _id: 'cccccccccccccccccccccccc',
       name: 'IELTS Basic',
       teacher: 'aaaaaaaaaaaaaaaaaaaaaaaa',
-      students: [],
-      pendingStudents: ['bbbbbbbbbbbbbbbbbbbbbbbb'],
-      save: mockSave
     })
 
     const res = await request(app)
@@ -240,6 +235,7 @@ describe('Class Analytics & Access API', () => {
 
     expect(res.body.success).toBe(true)
     expect(res.body.message).toContain('Đã duyệt')
-    expect(mockSave).toHaveBeenCalled()
+    expect(rosterOf('cccccccccccccccccccccccc')).toContain('bbbbbbbbbbbbbbbbbbbbbbbb')
+    expect(rosterOf('cccccccccccccccccccccccc', 'pending')).toEqual([])
   })
 })

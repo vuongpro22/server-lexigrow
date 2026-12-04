@@ -1,6 +1,8 @@
 import { randomInt } from 'node:crypto'
 import { OAuth2Client } from 'google-auth-library'
 import User from '../models/User.js'
+import { getLinkedChildren } from '../services/parentLink.service.js'
+import { getUserRoleCodes } from '../services/rbac.service.js'
 import PendingUser from '../models/PendingUser.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import asyncHandler from '../utils/asyncHandler.js'
@@ -28,12 +30,11 @@ const assertStringFields = (fields, message) => {
  */
 const sendTokenResponse = async (user, statusCode, res) => {
 
-  if (user.role === 'parent' && typeof user.populate === 'function') {
-    await user.populate('children', 'name email avatar englishLevel')
-  }
-
   // Remove password and sensitive reset fields from output
   const userData = user.toObject ? user.toObject() : { ...user }
+  const roles = await getUserRoleCodes(user)
+  userData.roles = roles
+  if (roles.includes('parent')) userData.children = await getLinkedChildren(user._id)
   delete userData.password
   delete userData.resetPasswordCode
   delete userData.resetPasswordExpire
@@ -191,11 +192,6 @@ export const login = asyncHandler(async (req, res) => {
     throw new ErrorResponse('Email hoặc mật khẩu không đúng.', 401)
   }
 
-  // Check if verified
-  if (user.isVerified === false) {
-    throw new ErrorResponse('Email chưa được xác thực. Vui lòng xác thực trước.', 401)
-  }
-
   // Check account status
   if (user.accountStatus === 'pending_approval') {
     throw new ErrorResponse('Tài khoản đang chờ Admin phê duyệt. Vui lòng chờ thông báo qua email.', 403)
@@ -220,12 +216,11 @@ export const login = asyncHandler(async (req, res) => {
 export const getMe = asyncHandler(async (req, res) => {
   const query = User.findById(req.user._id)
   const user = await (typeof query?.select === 'function' ? query.select('-resetPasswordCode -resetPasswordExpire -passwordVersion -emailChange') : query)
-  if (user && user.role === 'parent' && typeof user.populate === 'function') {
-    await user.populate('children', 'name email avatar englishLevel')
-  }
-
   const userData = user ? (user.toObject ? user.toObject() : { ...user }) : null
   if (userData) {
+    const roles = await getUserRoleCodes(user)
+    userData.roles = roles
+    if (roles.includes('parent')) userData.children = await getLinkedChildren(user._id)
     delete userData.password
     delete userData.resetPasswordCode
     delete userData.resetPasswordExpire
@@ -338,7 +333,6 @@ export const googleAuth = asyncHandler(async (req, res) => {
       englishLevel: '',
       institution: '',
       password: googleId + process.env.JWT_SECRET, // Placeholder password
-      isVerified: true,
     }
 
     user = await User.create(userFields)
@@ -549,7 +543,6 @@ export const verifyEmail = asyncHandler(async (req, res) => {
     role: pending.role,
     englishLevel: pending.englishLevel,
     institution: pending.institution,
-    isVerified: true,
     accountStatus: requiresApproval ? 'pending_approval' : 'active',
   }
 

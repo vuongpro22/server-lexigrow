@@ -756,7 +756,7 @@ export const calculateCefrDistribution = async (content, globalVocabList = null)
       if (entry.awl && !['A1', 'A2', 'B1', 'B2', 'C1', 'C2'].includes(entry.cefr)) {
         cefrCounts.AWL++
       }
-      if (['B2', 'C1', 'C2'].includes(entry.cefr) || entry.awl) advancedCount++
+      if (['B2', 'C1', 'C2'].includes(entry.cefr)) advancedCount++
     }
   }
 
@@ -829,6 +829,7 @@ export const analyzeEssay = async (essayContent, customPrompt, pastScoresSummary
   prompt += '\n\nFor each sentence-level improvement, include the exact original sentence in quote and a corrected or clearer full-sentence alternative in suggestedRevision. Preserve the student\'s intended meaning and level. Use an empty string when a rewrite is not appropriate.'
   // Always sent, even when an admin-configured SYSTEM_ANALYSIS_PROMPT replaces the default template.
   prompt += `\n\nEvery suggestion object also has "errorCategory". For an improvement, set it to exactly one of: ${ERROR_CATEGORY_CODES.join(', ')} (always these English codes, whatever the output language). For a strength, use an empty string.`
+  prompt += '\n\nLANGUAGE REQUIREMENT: This platform grades English essays ONLY. If the submitted essay is NOT written in English (written in any other language, with or without diacritics), set ALL numeric scores (vocabularyDiversity, lexicalResource, grammarAccuracy, coherence, complexityIndex, promptAdherence) to 0 and explain clearly in learningPatterns.feedback that the essay must be written in English.'
 
   // Ensure natural-language output fields are generated in the viewer's
   // language (BUG-08 follow-up: AI feedback must not stay English-only).
@@ -1993,7 +1994,9 @@ ${wrapUntrustedPromptJson('text_to_translate_json', text, 15000)}`
       status: 'failure',
       errorMessage: error.message
     })
-    return `[Lỗi dịch: ${error.message}]`
+    const err = new Error('Translation service is temporarily unavailable. Please try again.')
+    err.statusCode = 502
+    throw err
   }
 }
 

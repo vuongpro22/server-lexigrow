@@ -29,10 +29,9 @@ const connectDB = async () => {
     console.log(`✅ MongoDB Connected: ${conn.connection.host}`)
     await syncPendingUserExpiryIndexes(PendingUser.collection)
     
-    // Auto verify legacy users
+    // Ensure legacy users without accountStatus default to active
     try {
       const User = (await import('../models/User.js')).default
-      await User.updateMany({ isVerified: { $exists: false } }, { $set: { isVerified: true } })
       await User.updateMany({ accountStatus: { $exists: false } }, { $set: { accountStatus: 'active' } })
     } catch (migError) {
       console.error(`Migration error: ${migError.message}`)

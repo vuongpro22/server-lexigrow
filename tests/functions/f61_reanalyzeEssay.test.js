@@ -1,6 +1,7 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest'
 import { createMockContext } from './testHelper.js'
 
+vi.mock('../../src/models/Enrollment.js', async () => (await import('../helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../../src/config/db.js', () => ({
   default: vi.fn().mockImplementation(() => Promise.resolve())
 }))
@@ -14,7 +15,7 @@ vi.mock('../../src/models/Essay.js', () => ({
 vi.mock('../../src/models/Class.js', () => ({
   default: {
     findById: vi.fn().mockReturnValue({ select: vi.fn().mockResolvedValue(null) }),
-    findOne: vi.fn().mockReturnValue({ select: vi.fn().mockReturnValue({ sort: vi.fn().mockResolvedValue(null) }) })
+    findOne: vi.fn().mockReturnValue({ sort: vi.fn().mockResolvedValue(null) })
   }
 }))
 
@@ -140,9 +141,7 @@ describe('F61: Reanalyze Essay (reanalyze)', () => {
     const { default: Class } = await import('../../src/models/Class.js')
     const { default: SystemPrompt } = await import('../../src/models/SystemPrompt.js')
     Class.findOne.mockReturnValueOnce({
-      select: vi.fn().mockReturnValue({
-        sort: vi.fn().mockResolvedValue({ teacher: 'teacher-1' }),
-      }),
+      sort: vi.fn().mockResolvedValue({ teacher: 'teacher-1' }),
     })
     SystemPrompt.findOne.mockReturnValueOnce({
       sort: vi.fn().mockResolvedValue({ _id: 'prompt-1', name: 'Strict Rubric', template: 'Focus on cohesion' }),

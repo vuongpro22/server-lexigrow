@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import request from 'supertest'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/config/db.js', () => ({
   default: vi.fn().mockResolvedValue()
 }))
@@ -46,7 +47,13 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
   authorize: (...roles) => (req, res, next) => {
     if (roles.includes(req.user.role)) return next()
     return res.status(403).json({ success: false, error: 'Forbidden' })
-  }
+  },
+  // Same decision as the real middleware for a primary role: the catalog.
+  requirePermission: (...codes) => async (req, res, next) => {
+    const { catalogPermissionsFor } = await import('../src/config/rbac.js')
+    if (codes.some(code => catalogPermissionsFor(req.user.role).includes(code))) return next()
+    return res.status(403).json({ success: false, error: 'Forbidden' })
+  },
 }))
 
 import app from '../src/index.js'

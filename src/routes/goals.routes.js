@@ -1,11 +1,11 @@
 import { Router } from 'express'
 import { getCurrentGoals, createGoals, updateGoals, getRecommendations } from '../controllers/goals.controller.js'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 
 const router = Router()
 
 router.use(protect)
-router.use(authorize('student'))
+router.use(requirePermission('vocab:practice'))
 
 router.route('/')
   .get(getCurrentGoals)

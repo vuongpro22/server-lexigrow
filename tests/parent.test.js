@@ -16,6 +16,7 @@ const mockQuery = (val) => {
 }
 
 // Mock db connection
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/config/db.js', () => ({
   default: vi.fn().mockImplementation(() => Promise.resolve())
 }))
@@ -83,6 +84,10 @@ vi.mock('../src/models/WeeklyGoal.js', () => ({
     findOne: vi.fn(),
   }
 }))
+vi.mock('../src/services/socket.service.js', async (importOriginal) => {
+  const actual = await importOriginal()
+  return { ...actual, syncParentLinkedRooms: vi.fn().mockResolvedValue(undefined) }
+})
 vi.mock('../src/services/masteryView.service.js', async (importOriginal) => {
   const actual = await importOriginal()
   return { ...actual, getMasteredWords: vi.fn() }
@@ -95,6 +100,7 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = { _id: 'mock_parent_id', role: 'parent', name: 'Mock Parent' }
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => {
     next()
   }
@@ -113,6 +119,7 @@ import WeeklyGoal from '../src/models/WeeklyGoal.js'
 import ChildLinkCode from '../src/models/ChildLinkCode.js'
 import ParentStudentLink from '../src/models/ParentStudentLink.js'
 import { getMasteredWords } from '../src/services/masteryView.service.js'
+import { syncParentLinkedRooms } from '../src/services/socket.service.js'
 
 describe('Parent API', () => {
   beforeEach(() => {
@@ -197,14 +204,9 @@ describe('Parent API', () => {
     })
     expect(linkMock.status).toBe('revoked')
     expect(linkMock.revokedBy).toBe('mock_parent_id')
-    expect(User.updateOne).toHaveBeenCalledWith(
-      { _id: 'mock_parent_id' },
-      { $pull: { parents: 'guardian_id' } }
-    )
-    expect(User.updateOne).toHaveBeenCalledWith(
-      { _id: 'guardian_id' },
-      { $pull: { children: 'mock_parent_id' } }
-    )
+    expect(linkMock.save).toHaveBeenCalled()
+    // ParentStudentLink is the only relationship record: no User array writes.
+    expect(User.updateOne).not.toHaveBeenCalled()
     expect(res.body.message).toBe('Guardian access removed successfully')
   })
 
@@ -242,7 +244,7 @@ describe('Parent API', () => {
       student: 'mock_student_id',
       relationship: 'guardian',
     })
-    expect(User.updateOne).toHaveBeenCalledTimes(2)
+    expect(User.updateOne).not.toHaveBeenCalled()
   })
 
   it('treats a double-submit from the same parent as an idempotent success', async () => {
@@ -276,7 +278,7 @@ describe('Parent API', () => {
     expect(res.body.data.linkId).toBe('link_id')
     expect(res.body.data.relationship).toBe('mother')
     expect(ParentStudentLink.create).not.toHaveBeenCalled()
-    expect(User.updateOne).toHaveBeenCalledTimes(2)
+    expect(User.updateOne).not.toHaveBeenCalled()
   })
 
   it('returns 409 while the first identical link request is still processing', async () => {
@@ -351,7 +353,8 @@ describe('Parent API', () => {
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({ _id: 'link_id', status: 'active', relationship: 'guardian' })
     ParentStudentLink.create.mockResolvedValue({ _id: 'link_id', relationship: 'guardian' })
-    User.updateOne.mockRejectedValueOnce(new Error('temporary write failure'))
+    // The link row exists; the room sync that follows it fails.
+    syncParentLinkedRooms.mockRejectedValueOnce(new Error('temporary write failure'))
 
     await request(app)
       .post('/api/parent/link')
@@ -411,10 +414,8 @@ describe('Parent API', () => {
     expect(res.body.success).toBe(true)
     expect(linkMock.status).toBe('revoked')
     expect(linkMock.revokedBy).toBe('mock_parent_id')
-    expect(User.updateOne).toHaveBeenCalledWith(
-      { _id: 'mock_parent_id' },
-      { $pull: { children: 'mock_student_id' } }
-    )
+    expect(User.updateOne).not.toHaveBeenCalled()
+    expect(syncParentLinkedRooms).toHaveBeenCalledWith('mock_parent_id', { revokedStudentId: 'mock_student_id' })
   })
 
   it('should get linked children list', async () => {

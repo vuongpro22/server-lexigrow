@@ -1,5 +1,10 @@
 import User from '../models/User.js'
 import Class from '../models/Class.js'
+import Role from '../models/Role.js'
+import UserRole from '../models/UserRole.js'
+import { hasAnyMembership, withdrawEverywhere } from '../services/enrollment.service.js'
+import { getUserRoleCodes, grantedRoleCodesFor, revokeAllUserRoles, userHasRole, userIdsWithGrantedRole } from '../services/rbac.service.js'
+import { ROLE_CODES } from '../config/rbac.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import sendEmail from '../utils/sendEmail.js'
@@ -9,6 +14,7 @@ import Notification from '../models/Notification.js'
 import ParentStudentLink from '../models/ParentStudentLink.js'
 import ChildLinkCode from '../models/ChildLinkCode.js'
 import { disconnectUserSockets, syncParentLinkedRooms } from '../services/socket.service.js'
+import { attachLinkedChildren, getActiveChildIds, getActiveParentIds } from '../services/parentLink.service.js'
 import { randomBytes } from 'node:crypto'
 import AuditLog from '../models/AuditLog.js'
 import Subscription from '../models/Subscription.js'
@@ -54,7 +60,14 @@ export const getUsers = asyncHandler(async (req, res) => {
       { email: { $regex: pattern, $options: 'i' } },
     ]
   }
-  if (role   && role   !== 'all') query.role          = role
+  if (typeof role === 'string' && role && role !== 'all') {
+    const grantedIds = ROLE_CODES.includes(role) ? await userIdsWithGrantedRole([role]) : []
+    if (grantedIds.length > 0) {
+      query.$and = [...(query.$and || []), { $or: [{ role }, { _id: { $in: grantedIds } }] }]
+    } else {
+      query.role = role
+    }
+  }
   if (status && status !== 'all') query.accountStatus = status
 
   const skip  = (page - 1) * limit
@@ -66,9 +79,27 @@ export const getUsers = asyncHandler(async (req, res) => {
     .skip(skip)
     .limit(limit)
 
+  const grantedByUser = await grantedRoleCodesFor((users || []).map(u => u._id))
+  const serializedUsers = (users || []).map(u => {
+    const obj = sanitize(u)
+    const grantedRoles = grantedByUser.get(String(obj._id)) || []
+    if (grantedRoles.length > 0) obj.grantedRoles = grantedRoles
+    return obj
+  })
+
   // Summary counts (always over the full dataset, not the filtered one)
   const [byRole, byStatus] = await Promise.all([
-    User.aggregate([{ $match: { accountStatus: { $ne: 'deleted' } } }, { $group: { _id: '$role', count: { $sum: 1 } } }]),
+    // Roles live in UserRole, so group the primary rows of non-deleted users.
+    User.aggregate([
+      { $match: { accountStatus: { $ne: 'deleted' } } },
+      { $lookup: { from: UserRole.collection.name, let: { uid: '$_id' }, as: 'primary', pipeline: [
+        { $match: { $expr: { $and: [{ $eq: ['$user', '$$uid'] }, { $eq: ['$source', 'primary'] }] } } },
+        { $lookup: { from: Role.collection.name, localField: 'role', foreignField: '_id', as: 'role' } },
+        { $project: { _id: 0, code: { $first: '$role.code' } } },
+      ] } },
+      { $unwind: '$primary' },
+      { $group: { _id: '$primary.code', count: { $sum: 1 } } },
+    ]),
     User.aggregate([{ $match: { accountStatus: { $ne: 'deleted' } } }, { $group: { _id: '$accountStatus', count: { $sum: 1 } } }]),
   ])
 
@@ -80,7 +111,7 @@ export const getUsers = asyncHandler(async (req, res) => {
     total,
     page,
     pages: Math.ceil(total / limit),
-    data: users,
+    data: serializedUsers,
     summary: { roleCounts, statusCounts },
   })
 })
@@ -162,13 +193,12 @@ export const updateUserRole = adminMutationHandler(async (req, res) => {
   if (user.role === 'teacher' && role !== 'teacher' && await Class.exists({ teacher: user._id, status: 'active' })) {
     throw new ErrorResponse('Transfer or archive this teacher’s active classes before changing their role', 409)
   }
-  if (user.role === 'student' && role !== 'student' && await Class.exists({ $or: [{ students: user._id }, { pendingStudents: user._id }] })) {
+  if (user.role === 'student' && role !== 'student' && await hasAnyMembership(user._id)) {
     throw new ErrorResponse('Remove this student from their classes before changing their role', 409)
   }
   if (role !== user.role && (user.role === 'parent' || user.role === 'student')) {
     const linkField = user.role === 'parent' ? 'parent' : 'student'
-    const hasLinks = (user.children?.length || 0) > 0 || (user.parents?.length || 0) > 0
-      || await ParentStudentLink.exists({ [linkField]: user._id, status: 'active' })
+    const hasLinks = await ParentStudentLink.exists({ [linkField]: user._id, status: 'active' })
     if (hasLinks) {
       throw new ErrorResponse('Unlink this user from their parent/student links before changing their role', 409)
     }
@@ -235,28 +265,28 @@ export const deleteUser = adminMutationHandler(async (req, res) => {
 
   const originalEmail = user.email
   const originalName = user.name
-  // Capture the parents before user.parents is cleared. They are needed to
+  const originalRole = user.role
+  const originalRoles = await getUserRoleCodes(user)
+  // Capture the parents before the links are revoked. They are needed to
   // evict live parent sockets from the deleted student's rooms afterwards.
-  const linkedParentIds = user.role === 'student'
-    ? [...new Set((user.parents || [])
-        .map(parentRef => String(parentRef?._id ?? parentRef ?? ''))
-        .filter(id => id && id !== 'undefined'))]
-    : []
+  const linkedParentIds = originalRoles.includes('student') ? await getActiveParentIds(user._id) : []
   await AuditLog.updateMany(
     { user: user._id, actorEmail: { $in: ['', null] } },
-    { $set: { actorName: originalName, actorEmail: originalEmail, actorRole: user.role } }
+    { $set: { actorName: originalName, actorEmail: originalEmail, actorRole: originalRole } }
   )
+  if (!['student', 'teacher', 'parent', 'admin'].includes(user.role)) {
+    user.role = 'student'
+  }
   user.accountStatus = 'deleted'
   user.name = 'Deleted user'
   user.email = `deleted-${user._id}@lexigrow.invalid`
   user.googleId = ''
   user.avatar = ''
-  user.children = []
-  user.parents = []
   user.password = randomBytes(32).toString('hex')
   user.resetPasswordCode = ''
   user.resetPasswordExpire = undefined
   await user.save()
+  await revokeAllUserRoles(user._id)
   await disconnectUserSockets(user._id)
 
   // Revoke both directions of every parent-student link and remove every
@@ -273,16 +303,9 @@ export const deleteUser = adminMutationHandler(async (req, res) => {
     }),
   ])
 
-  // Pull the dead id from both denormalised arrays regardless of which side
-  // of the relationship the deleted account was on.
-  await Promise.all([
-    User.updateMany({ children: user._id }, { $pull: { children: user._id } }),
-    User.updateMany({ parents: user._id }, { $pull: { parents: user._id } }),
-  ])
-
   // A deleted student must not leave a still-valid one-time code behind that
   // could be used against a recycled/recreated account.
-  const deletedLinkCodes = user.role === 'student'
+  const deletedLinkCodes = originalRoles.includes('student')
     ? await ChildLinkCode.deleteMany({ student: user._id })
     : null
 
@@ -308,14 +331,11 @@ export const deleteUser = adminMutationHandler(async (req, res) => {
 
   // Drop the dead reference so class rosters and studentCount stop counting a
   // user that no longer exists.
-  await Class.updateMany(
-    { $or: [{ students: user._id }, { pendingStudents: user._id }] },
-    { $pull: { students: user._id, pendingStudents: user._id } }
-  )
+  await withdrawEverywhere(user._id)
 
   const auditDetails = {
     email: originalEmail,
-    role: user.role,
+    role: originalRole,
     name: originalName,
   }
   if (deletedEssays.modifiedCount > 0) auditDetails.softDeletedEssays = deletedEssays.modifiedCount
@@ -324,7 +344,7 @@ export const deleteUser = adminMutationHandler(async (req, res) => {
   if (deletedNotifications?.deletedCount > 0) auditDetails.deletedNotifications = deletedNotifications.deletedCount
   if (deletedLinkCodes?.deletedCount > 0) auditDetails.deletedLinkCodes = deletedLinkCodes.deletedCount
 
-  if (user.role === 'teacher') {
+  if (originalRoles.includes('teacher')) {
     const archiveResult = await Class.updateMany(
       { teacher: user._id },
       { $set: { status: 'archived' } }
@@ -355,12 +375,13 @@ export const getPendingApprovals = asyncHandler(async (req, res) => {
 
   const skip  = (page - 1) * limit
   const total = await User.countDocuments(query)
-  const users = await User.find(query)
-    .populate('children', 'name email')
+  const rows = await User.find(query)
     .select('-password -resetPasswordCode')
     .sort({ createdAt: 1 }) // oldest first — FIFO
     .skip(skip)
     .limit(limit)
+  const users = (rows || []).map(row => (typeof row?.toObject === 'function' ? row.toObject() : row))
+  await attachLinkedChildren(users)
 
   res.status(200).json({
     success: true,
@@ -510,20 +531,20 @@ export const sendStudentVerification = adminMutationHandler(async (req, res) => 
   if (parent.accountStatus !== 'pending_approval') {
     throw new ErrorResponse('User is not in pending_approval status', 400)
   }
-  if (!parent.children || parent.children.length === 0) {
+  const childIds = await getActiveChildIds(parent._id)
+  if (childIds.length === 0) {
     throw new ErrorResponse('No children associated with this parent', 400)
   }
 
-  const toIdString = ref => String(ref?._id ?? ref ?? '')
   const requestedChildId = req.body?.childId
-  const isPresent = requestedChildId && parent.children.some(c => toIdString(c) === String(requestedChildId))
+  const isPresent = requestedChildId && childIds.includes(String(requestedChildId))
   if (requestedChildId && !isPresent) {
     throw new ErrorResponse('Child is not associated with this parent', 400)
   }
-  const fallbackChildId = toIdString(parent.children[0])
+  const fallbackChildId = childIds[0]
   const childId = isPresent ? requestedChildId : fallbackChildId
   const child = await User.findById(childId)
-  if (!child || child.role !== 'student' || child.accountStatus !== 'active') {
+  if (!child || !(await userHasRole(child, 'student')) || child.accountStatus !== 'active') {
     throw new ErrorResponse('Child student not found', 404)
   }
 

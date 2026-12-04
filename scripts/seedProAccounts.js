@@ -94,8 +94,8 @@ async function seedProAccounts() {
 
     // 2. Upsert Student Pro
     let studentProUser = await User.findOne({ email: studentProEmail })
-    if (studentProUser && (studentProUser.role !== 'student' || studentProUser.accountStatus !== 'active' || studentProUser.isVerified !== true)) {
-      throw new Error('Configured Student Pro fixture must already be an active, verified student')
+    if (studentProUser && (studentProUser.role !== 'student' || studentProUser.accountStatus !== 'active')) {
+      throw new Error('Configured Student Pro fixture must already be an active student')
     }
 
     if (!studentProUser) {
@@ -104,7 +104,7 @@ async function seedProAccounts() {
         email: studentProEmail,
         password: seedPassword,
         role: 'student',
-        isVerified: true,
+        accountStatus: 'active',
         institution: 'LexiGrow Academy Pro',
         learningProfile: {
           targetLevel: 'B2',
@@ -143,8 +143,8 @@ async function seedProAccounts() {
 
     // 3. Upsert Teacher Pro
     let teacherProUser = await User.findOne({ email: teacherProEmail })
-    if (teacherProUser && (teacherProUser.role !== 'teacher' || teacherProUser.accountStatus !== 'active' || teacherProUser.isVerified !== true)) {
-      throw new Error('Configured Teacher Pro fixture must already be an active, verified teacher')
+    if (teacherProUser && (teacherProUser.role !== 'teacher' || teacherProUser.accountStatus !== 'active')) {
+      throw new Error('Configured Teacher Pro fixture must already be an active teacher')
     }
 
     if (!teacherProUser) {
@@ -153,7 +153,7 @@ async function seedProAccounts() {
         email: teacherProEmail,
         password: seedPassword,
         role: 'teacher',
-        isVerified: true,
+        accountStatus: 'active',
         institution: 'Trung Tâm Tiếng Anh LexiGrow Master',
       })
       console.log(`Created user: ${teacherProEmail}`)
@@ -188,10 +188,10 @@ async function seedProAccounts() {
     console.log('            DANH SÁCH TOÀN BỘ TÀI KHOẢN TRONG HỆ THỐNG          ')
     console.log('===============================================================\n')
 
-    const allUsers = await User.find({}).sort({ role: 1, email: 1 }).lean()
-    
+    const allUsers = (await User.find({ email: { $in: [studentProEmail, teacherProEmail] } }).lean())
+      .sort((a, b) => (a.role || '').localeCompare(b.role || '') || a.email.localeCompare(b.email))
+
     for (const u of allUsers) {
-      if (![studentProEmail, teacherProEmail].includes(u.email)) continue
       const tierInfo = await getUserEffectiveTier(u)
       const expires = tierInfo.expiresAt ? new Date(tierInfo.expiresAt).toLocaleDateString('vi-VN') : 'Vĩnh viễn (Free)'
       console.log(`- [${u.role.toUpperCase()}] ${u.email}`)

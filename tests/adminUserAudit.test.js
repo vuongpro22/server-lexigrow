@@ -1,5 +1,6 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Essay.js', () => ({ default: { updateMany: vi.fn().mockResolvedValue({ modifiedCount: 0 }) } }))
 
 // Controller-only tests; cross-process locking is exercised against MongoDB in adminMutationConcurrency.test.js.
@@ -17,6 +18,7 @@ vi.mock('../src/config/db.js', () => ({
 }))
 
 const mocks = vi.hoisted(() => ({
+  links: [],
   userFindById: vi.fn(),
   linkExists: vi.fn(),
   linkUpdateMany: vi.fn(),
@@ -97,8 +99,19 @@ vi.mock('../src/models/ParentStudentLink.js', () => ({
   default: {
     updateMany: (...a) => mocks.linkUpdateMany(...a),
     exists: (...a) => mocks.linkExists(...a),
+    find: (filter) => {
+      const rows = mocks.links.filter(row => row.status === filter.status
+        && (!filter.parent || row.parent === filter.parent)
+        && (!filter.student || row.student === filter.student))
+      return { select() { return this }, lean: () => Promise.resolve(rows) }
+    },
   },
 }))
+
+// Active parent-student links are the only relationship record.
+const linkParent = (parent, ...students) => {
+  for (const student of students) mocks.links.push({ parent, student, status: 'active' })
+}
 
 vi.mock('../src/models/ChildLinkCode.js', () => ({
   default: {
@@ -118,18 +131,26 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = { _id: 'admin_1', role: 'admin', name: 'Mock Admin' }
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
   optionalAuth: (req, res, next) => next(),
 }))
 
 import request from 'supertest'
 import app from '../src/index.js'
+import { enrollmentRows, resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 import User from '../src/models/User.js'
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.links.length = 0
   mocks.auditCreate.mockResolvedValue({ _id: 'audit_1' })
-  mocks.linkExists.mockResolvedValue(null)
+  mocks.linkExists.mockImplementation(async (filter) => (
+    mocks.links.some(row => row.status === filter.status
+      && (!filter.parent || row.parent === filter.parent)
+      && (!filter.student || row.student === filter.student))
+      ? { _id: 'link_1' } : null
+  ))
   mocks.linkUpdateMany.mockResolvedValue({ modifiedCount: 0 })
   mocks.notificationDeleteMany.mockResolvedValue({ deletedCount: 0 })
   mocks.childLinkCodeDeleteMany.mockResolvedValue({ deletedCount: 0 })
@@ -238,14 +259,16 @@ describe('admin user actions write an audit entry', () => {
   })
 
   it('drops the deleted user from class rosters and pending lists', async () => {
+    resetEnrollments()
+    seedEnrollments('class_a', ['user_1'])
+    seedEnrollments('class_b', ['user_1'], 'pending')
+    seedEnrollments('class_a', ['other_student'])
     mocks.userFindById.mockResolvedValue(makeUser({ _id: 'user_1', role: 'student' }))
 
     await request(app).delete('/api/admin/users/user_1').expect(200)
 
-    expect(mocks.classUpdateMany).toHaveBeenCalledWith(
-      { $or: [{ students: 'user_1' }, { pendingStudents: 'user_1' }] },
-      { $pull: { students: 'user_1', pendingStudents: 'user_1' } }
-    )
+    expect(enrollmentRows({ student: 'user_1' }).map(row => row.status)).toEqual(['removed', 'removed'])
+    expect(enrollmentRows({ student: 'other_student' })[0].status).toBe('active')
   })
 
   it('removes a deleted parent from every student and revokes both link directions', async () => {
@@ -253,8 +276,8 @@ describe('admin user actions write an audit entry', () => {
       _id: 'parent_1',
       role: 'parent',
       accountStatus: 'active',
-      children: ['child_1'],
     }))
+    linkParent('parent_1', 'child_1')
     mocks.linkUpdateMany.mockResolvedValue({ modifiedCount: 1 })
     mocks.notificationDeleteMany.mockResolvedValue({ deletedCount: 2 })
 
@@ -264,9 +287,9 @@ describe('admin user actions write an audit entry', () => {
       { $or: [{ parent: 'parent_1' }, { student: 'parent_1' }], status: 'active' },
       { $set: expect.objectContaining({ status: 'revoked' }) }
     )
-    expect(User.updateMany).toHaveBeenCalledWith(
-      { parents: 'parent_1' },
-      { $pull: { parents: 'parent_1' } }
+    expect(User.updateMany).not.toHaveBeenCalledWith(
+      expect.objectContaining({ parents: expect.anything() }),
+      expect.anything(),
     )
     expect(mocks.notificationDeleteMany).toHaveBeenCalledWith({
       $or: [{ recipient: 'parent_1' }, { relatedUser: 'parent_1' }],
@@ -286,8 +309,9 @@ describe('admin user actions write an audit entry', () => {
       _id: 'student_1',
       role: 'student',
       accountStatus: 'active',
-      parents: ['parent_1', 'parent_2'],
     }))
+    linkParent('parent_1', 'student_1')
+    linkParent('parent_2', 'student_1')
     mocks.childLinkCodeDeleteMany.mockResolvedValue({ deletedCount: 1 })
 
     await request(app).delete('/api/admin/users/student_1').expect(200)
@@ -301,9 +325,9 @@ describe('admin user actions write an audit entry', () => {
       'parent_2',
       { revokedStudentId: 'student_1' }
     )
-    expect(User.updateMany).toHaveBeenCalledWith(
-      { children: 'student_1' },
-      { $pull: { children: 'student_1' } }
+    expect(User.updateMany).not.toHaveBeenCalledWith(
+      expect.objectContaining({ children: expect.anything() }),
+      expect.anything(),
     )
   })
 
@@ -461,7 +485,8 @@ describe('admin user actions write an audit entry', () => {
   })
 
   it('refuses to change the role of a parent that still has linked children', async () => {
-    mocks.userFindById.mockResolvedValue(makeUser({ role: 'parent', accountStatus: 'active', children: ['child_1'] }))
+    mocks.userFindById.mockResolvedValue(makeUser({ role: 'parent', accountStatus: 'active' }))
+    linkParent('user_1', 'child_1')
 
     const res = await request(app)
       .patch('/api/admin/users/user_1/role')
@@ -482,10 +507,12 @@ describe('admin user actions write an audit entry', () => {
   })
 
   it('refuses parent verification when the target is not a parent or the child is not an active student', async () => {
-    mocks.userFindById.mockResolvedValue(makeUser({ role: 'teacher', children: ['child_1'] }))
+    mocks.userFindById.mockResolvedValue(makeUser({ role: 'teacher' }))
+    linkParent('user_1', 'child_1')
     await request(app).post('/api/admin/approvals/user_1/verify-via-student').expect(400)
 
-    const parent = makeUser({ _id: 'parent_1', role: 'parent', children: ['child_1'] })
+    const parent = makeUser({ _id: 'parent_1', role: 'parent' })
+    linkParent('parent_1', 'child_1')
     mocks.userFindById.mockImplementation((id) => (
       id === 'parent_1' ? parent : makeUser({ _id: 'child_1', accountStatus: 'suspended' })
     ))
@@ -498,8 +525,8 @@ describe('admin user actions write an audit entry', () => {
       _id: 'parent_1',
       role: 'parent',
       email: 'parent@example.com',
-      children: ['child_1'],
     })
+    linkParent('parent_1', 'child_1')
     mocks.userFindById.mockImplementation((id) => (
       id === 'parent_1' ? parent : makeUser({ _id: 'child_1', email: 'child@example.com', accountStatus: 'active' })
     ))
@@ -521,8 +548,8 @@ describe('admin user actions write an audit entry', () => {
       _id: 'parent_1',
       role: 'parent',
       email: 'parent@example.com',
-      children: ['child_1', 'child_2'],
     })
+    linkParent('parent_1', 'child_1', 'child_2')
     mocks.userFindById.mockImplementation((id) => {
       if (id === 'parent_1') return parent
       if (id === 'child_2') return makeUser({ _id: 'child_2', email: 'child2@example.com', accountStatus: 'active' })
@@ -544,7 +571,8 @@ describe('admin user actions write an audit entry', () => {
   })
 
   it('sends the student verification notification in Vietnamese', async () => {
-    const parent = makeUser({ _id: 'parent_1', role: 'parent', name: 'Phụ Huynh A', email: 'parent@example.com', children: ['child_1'] })
+    const parent = makeUser({ _id: 'parent_1', role: 'parent', name: 'Phụ Huynh A', email: 'parent@example.com' })
+    linkParent('parent_1', 'child_1')
     mocks.userFindById.mockImplementation((id) => (
       id === 'parent_1' ? parent : makeUser({ _id: 'child_1', accountStatus: 'active' })
     ))
@@ -560,7 +588,8 @@ describe('admin user actions write an audit entry', () => {
   })
 
   it('does not stack a second verification while the first is still unanswered', async () => {
-    const parent = makeUser({ _id: 'parent_1', role: 'parent', children: ['child_1'] })
+    const parent = makeUser({ _id: 'parent_1', role: 'parent' })
+    linkParent('parent_1', 'child_1')
     mocks.userFindById.mockImplementation((id) => (
       id === 'parent_1' ? parent : makeUser({ _id: 'child_1', accountStatus: 'active' })
     ))
@@ -579,7 +608,8 @@ describe('admin user actions write an audit entry', () => {
   })
 
   it('runs the verification inside the admin mutation lock', async () => {
-    const parent = makeUser({ _id: 'parent_1', role: 'parent', children: ['child_1'] })
+    const parent = makeUser({ _id: 'parent_1', role: 'parent' })
+    linkParent('parent_1', 'child_1')
     mocks.userFindById.mockImplementation((id) => (
       id === 'parent_1' ? parent : makeUser({ _id: 'child_1', accountStatus: 'active' })
     ))
@@ -598,8 +628,8 @@ describe('admin user actions write an audit entry', () => {
       _id: 'parent_1',
       role: 'parent',
       email: 'parent@example.com',
-      children: ['child_1'],
     })
+    linkParent('parent_1', 'child_1')
     mocks.userFindById.mockResolvedValue(parent)
 
     const res = await request(app)

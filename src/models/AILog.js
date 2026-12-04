@@ -46,5 +46,8 @@ const aiLogSchema = new mongoose.Schema({
   timestamps: true,
 })
 
+// Admin AI logs list and monitoring views sort by newest first.
+aiLogSchema.index({ createdAt: -1 })
+
 const AILog = mongoose.model('AILog', aiLogSchema)
 export default AILog

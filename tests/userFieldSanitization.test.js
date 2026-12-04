@@ -39,6 +39,7 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = state.user
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
 }))
 

@@ -99,6 +99,13 @@ describe('PayOS transaction activation', () => {
     expect(mocks.subscriptionCreate).not.toHaveBeenCalled()
   })
 
+  it('rejects a currency mismatch before claiming or activating an order', async () => {
+    await expect(activatePaidTransaction(123, { amount: 99000, currency: 'USD' }))
+      .rejects.toMatchObject({ code: 'PAYMENT_CURRENCY_MISMATCH' })
+    expect(mocks.transactionClaim).not.toHaveBeenCalled()
+    expect(mocks.subscriptionCreate).not.toHaveBeenCalled()
+  })
+
   it('does not activate an already-paid order twice', async () => {
     mocks.transactionFindOne.mockResolvedValue({ ...transaction, status: 'PAID' })
     await expect(activatePaidTransaction(123, { amount: 99000 })).resolves.toBeNull()

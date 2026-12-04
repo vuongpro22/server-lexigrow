@@ -7,6 +7,7 @@ const state = vi.hoisted(() => ({
   linkExists: false,
 }))
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/config/db.js', () => ({
   default: vi.fn().mockResolvedValue(),
 }))
@@ -75,13 +76,17 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = state.user
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
 }))
 
 import app from '../src/index.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 
 describe('Comments API Object-Level Authorization (BOLA/IDOR)', () => {
   beforeEach(() => {
+    resetEnrollments()
+    seedEnrollments('class1', ['student1'])
     state.user = { _id: 'student1', role: 'student' }
     state.classExists = false
     state.linkExists = false

@@ -3,6 +3,7 @@ import Subscription from '../models/Subscription.js'
 import SubscriptionPlan from '../models/SubscriptionPlan.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import { findBestActiveSubscription } from '../utils/subscriptionTier.js'
+import { FREE_TEACHER_MAX_CLASSES } from '../constants/teacherQuota.js'
 
 // Archived classes do not consume class slots, but drafts do: otherwise a
 // teacher could park classes as drafts and keep creating new ones forever.
@@ -20,7 +21,7 @@ export async function assertClassCapacity(teacherId, { excludeClassId = null } =
     : null
   const limit = Number.isInteger(plan?.maxClasses) && plan.maxClasses >= 0
     ? plan.maxClasses
-    : 1
+    : FREE_TEACHER_MAX_CLASSES
   const filter = { teacher: teacherId, status: { $ne: 'archived' } }
   if (excludeClassId) filter._id = { $ne: excludeClassId }
   const used = await Class.countDocuments(filter)

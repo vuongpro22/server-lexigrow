@@ -8,27 +8,27 @@ import {
   deleteAssignment,
   getAssignmentSubmissions,
 } from '../controllers/assignment.controller.js'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 
 const router = Router()
 
 router.use(protect)
 
 // Student: get their assignment inbox
-router.get('/inbox', authorize('student'), getAssignmentInbox)
+router.get('/inbox', requirePermission('class:join'), getAssignmentInbox)
 
 // Teacher: get submissions for assignment
-router.get('/:id/submissions', authorize('teacher'), getAssignmentSubmissions)
+router.get('/:id/submissions', requirePermission('assignment:manage'), getAssignmentSubmissions)
 
 // Teacher: create; Both: list assignments by class
 router.route('/')
-  .post(authorize('teacher'), createAssignment)
-  .get(authorize('teacher', 'student'), getAssignmentsByClass)
+  .post(requirePermission('assignment:manage'), createAssignment)
+  .get(requirePermission('assignment:manage', 'class:join'), getAssignmentsByClass)
 
 // Both: get single assignment; teacher: update/delete
 router.route('/:id')
-  .get(authorize('teacher', 'student'), getAssignmentById)
-  .put(authorize('teacher'), updateAssignment)
-  .delete(authorize('teacher'), deleteAssignment)
+  .get(requirePermission('assignment:manage', 'class:join'), getAssignmentById)
+  .put(requirePermission('assignment:manage'), updateAssignment)
+  .delete(requirePermission('assignment:manage'), deleteAssignment)
 
 export default router

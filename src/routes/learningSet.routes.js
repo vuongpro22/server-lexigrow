@@ -7,7 +7,7 @@ import {
   updateLearningSet,
   deleteLearningSet
 } from '../controllers/learningSet.controller.js'
-import { protect, authorize, optionalAuth } from '../middleware/auth.middleware.js'
+import { protect, requirePermission, optionalAuth } from '../middleware/auth.middleware.js'
 
 const router = Router()
 
@@ -16,11 +16,11 @@ router.get('/explore', optionalAuth, getExploreLearningSets)
 
 router.route('/')
   .get(optionalAuth, getLearningSets)
-  .post(protect, authorize('admin'), createLearningSet)
+  .post(protect, requirePermission('content:manage'), createLearningSet)
 
 router.route('/:slug')
   .get(optionalAuth, getLearningSetBySlug)
-  .put(protect, authorize('admin'), updateLearningSet)
-  .delete(protect, authorize('admin'), deleteLearningSet)
+  .put(protect, requirePermission('content:manage'), updateLearningSet)
+  .delete(protect, requirePermission('content:manage'), deleteLearningSet)
 
 export default router

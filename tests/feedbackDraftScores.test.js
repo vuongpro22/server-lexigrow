@@ -3,8 +3,10 @@ import ManualFeedback from '../src/models/ManualFeedback.js'
 import Essay from '../src/models/Essay.js'
 import AIAnalysis from '../src/models/AIAnalysis.js'
 import Class from '../src/models/Class.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 import { createFeedback, updateFeedback, submitFeedback } from '../src/controllers/feedback.controller.js'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/ManualFeedback.js', () => ({ default: { findOne: vi.fn(), create: vi.fn() } }))
 vi.mock('../src/models/Essay.js', () => ({ default: { findById: vi.fn(), findByIdAndUpdate: vi.fn() } }))
 vi.mock('../src/models/AIAnalysis.js', () => ({ default: Object.assign(vi.fn(), { findOne: vi.fn() }) }))
@@ -19,6 +21,8 @@ describe('draft feedback scores stay separate from published analysis', () => {
   let analysis
   beforeEach(() => {
     vi.clearAllMocks()
+    resetEnrollments()
+    seedEnrollments('class', ['student'])
     analysis = { overallScore: 6, isTeacherGraded: false, scores: { grammarAccuracy: 6 }, save: vi.fn().mockResolvedValue() }
     AIAnalysis.findOne.mockResolvedValue(analysis)
     Class.findOne.mockReturnValue({

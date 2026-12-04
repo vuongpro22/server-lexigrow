@@ -10,6 +10,13 @@ import asyncHandler from '../utils/asyncHandler.js'
 import { classifyStudents, classifyStudentStatus } from '../services/studentStatus.service.js'
 import { classifyGrammarSuggestion, DEFAULT_GRAMMAR_CATEGORY, GRAMMAR_CATEGORIES } from '../utils/grammarCategory.js'
 import { buildTeacherEssayScopeFromClassIds } from '../utils/essayAccess.js'
+import { getActiveStudentIds, getClassIdsForStudent, getRosterMap, isEnrolled } from '../services/enrollment.service.js'
+
+const teacherClassesOfStudent = async (teacherId, studentId, extra = {}) => Class.find({
+  ...extra,
+  teacher: teacherId,
+  _id: { $in: await getClassIdsForStudent(studentId) },
+})
 
 /**
  * TEACH-03 / LG-01: teacher essay visibility is scoped by the essay's real
@@ -23,8 +30,10 @@ import { buildTeacherEssayScopeFromClassIds } from '../utils/essayAccess.js'
  */
 export const getDashboard = asyncHandler(async (req, res) => {
   const classes = await Class.find({ teacher: req.user._id })
+  const rosters = await getRosterMap(classes.map(c => c._id))
+  const studentsOf = cls => (rosters.get(String(cls._id)) || []).map(s => s.toString())
   // De-duplicate students who may be in multiple classes
-  const allStudentIds = [...new Set(classes.flatMap(c => c.students.map(s => s.toString())))]
+  const allStudentIds = [...new Set(classes.flatMap(studentsOf))]
 
   const totalClasses  = classes.length
   const totalStudents = allStudentIds.length
@@ -55,7 +64,7 @@ export const getDashboard = asyncHandler(async (req, res) => {
 
   // ── Class summary ────────────────────────────────────────────────────
   const classSummary = await Promise.all(classes.map(async (cls) => {
-    const studentIds = cls.students.map(s => s.toString())
+    const studentIds = studentsOf(cls)
     const essayIds   = await Essay
       .find({ student: { $in: studentIds }, status: { $ne: 'draft' } })
       .distinct('_id')
@@ -67,7 +76,7 @@ export const getDashboard = asyncHandler(async (req, res) => {
     return {
       _id:      cls._id,
       name:     cls.name,
-      students: cls.students.length,
+      students: studentIds.length,
       avgTTR,
       status:   cls.status,
     }
@@ -98,9 +107,7 @@ export const getStudentAnalytics = asyncHandler(async (req, res) => {
 
   // Verify teacher has this student in one of their classes. Archived classes
   // remain readable, but only essays belonging to those classes are included.
-  const teacherClasses = await Class.find({
-    teacher: req.user._id,
-    students: student._id,
+  const teacherClasses = await teacherClassesOfStudent(req.user._id, student._id, {
     status: { $in: ['active', 'archived'] },
   })
   if (teacherClasses.length === 0) {
@@ -195,7 +202,7 @@ export const getStudentEssays = asyncHandler(async (req, res) => {
   // another teacher's class must not leak through this endpoint.
   const teacherClasses = await Class.find({
     teacher: req.user._id,
-    students: req.params.id,
+    _id: { $in: await getClassIdsForStudent(req.params.id) },
     status: { $in: ['active', 'archived'] },
   }).select('_id').lean()
   if (teacherClasses.length === 0) {
@@ -233,7 +240,7 @@ export const getStudentVocabulary = asyncHandler(async (req, res) => {
   const { page = 1, limit = 20, category, mastery, sort = 'createdAt' } = req.query
 
   // Verify teacher has this student in one of their classes
-  const teacherClasses = await Class.find({ teacher: req.user._id, students: studentId })
+  const teacherClasses = await teacherClassesOfStudent(req.user._id, studentId)
   if (teacherClasses.length === 0) {
     throw new ErrorResponse('Student not in any of your classes', 403)
   }
@@ -332,7 +339,7 @@ export const getClassAnalytics = asyncHandler(async (req, res) => {
     throw new ErrorResponse('Not authorized', 403)
   }
 
-  const studentIds = cls.students.map(s => s.toString())
+  const studentIds = (await getActiveStudentIds(cls._id)).map(s => s.toString())
   
   if (studentIds.length === 0) {
     return res.status(200).json({
@@ -432,7 +439,7 @@ export const getClassInsights = asyncHandler(async (req, res) => {
     throw new ErrorResponse('Not authorized', 403)
   }
 
-  const studentIds = cls.students.map(s => s.toString())
+  const studentIds = (await getActiveStudentIds(cls._id)).map(s => s.toString())
   
   if (studentIds.length === 0) {
     return res.status(200).json({
@@ -558,14 +565,14 @@ export const getClassInsights = asyncHandler(async (req, res) => {
  * @access  Private (teacher, student)
  */
 export const getClassLeaderboard = asyncHandler(async (req, res) => {
-  const cls = await Class.findById(req.params.id).populate('students', 'name email englishLevel anonymousNickname')
+  const cls = await Class.findById(req.params.id)
   if (!cls) {
     throw new ErrorResponse('Class not found', 404)
   }
 
   // Authorize: teacher of class, or student in class
   const isTeacher = cls.teacher.toString() === req.user._id.toString()
-  const isStudent = cls.students.some(s => s._id.toString() === req.user._id.toString())
+  const isStudent = !isTeacher && await isEnrolled(cls._id, req.user._id)
   if (!isTeacher && !isStudent) {
     throw new ErrorResponse('Not authorized to view this class leaderboard', 403)
   }
@@ -607,9 +614,14 @@ export const getClassLeaderboard = asyncHandler(async (req, res) => {
     return nickname
   }
 
-  const isStudentViewer = req.user.role === 'student'
+  // Only the class owner sees student ids. Anyone else reaching this point is
+  // an enrolled member (whatever their primary role) and gets nicknames only.
+  const isStudentViewer = !isTeacher
 
-  const leaderboard = await Promise.all(cls.students.map(async (student) => {
+  // Full documents: generateUniqueNickname saves the nickname it assigns.
+  const roster = await User.find({ _id: { $in: await getActiveStudentIds(cls._id) } })
+    .select('name email englishLevel anonymousNickname')
+  const leaderboard = await Promise.all(roster.map(async (student) => {
     // 1. Generate nickname
     const anonName = await generateUniqueNickname(student)
 

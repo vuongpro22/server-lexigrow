@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import {
   gamePlayRateLimiter,
   gameSubmitRateLimiter,
@@ -7,7 +7,7 @@ import {
 import { finishGame, startGame, submitGameAnswer, heartbeatGame } from '../controllers/game.controller.js'
 
 const router = Router()
-router.use(protect, authorize('student'))
+router.use(protect, requirePermission('vocab:practice'))
 
 router.post('/:gameKey/sessions', gamePlayRateLimiter, startGame)
 router.post('/:gameKey/sessions/:id/answers', gameSubmitRateLimiter, submitGameAnswer)

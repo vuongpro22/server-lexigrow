@@ -2,6 +2,8 @@ import jwt from 'jsonwebtoken'
 import User from '../models/User.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import asyncHandler from '../utils/asyncHandler.js'
+import { getUserPermissions } from '../services/rbac.service.js'
+import { PERMISSIONS, catalogPermissionsFor } from '../config/rbac.js'
 if (!process.env.JWT_SECRET) {
   throw new Error('FATAL: JWT_SECRET is not configured')
 }
@@ -56,6 +58,37 @@ export const authorize = (...roles) => {
     }
     next()
   }
+}
+
+
+/**
+ * Authorize by permission (RBAC). Passes when the user holds ANY of `codes`.
+ *
+ * The primary role (`User.role`) is checked against the catalog first, with no
+ * database read: `ensureRbacCatalog()` makes RolePermission mirror the catalog
+ * at boot. Only when that misses are extra role grants (UserRole) loaded, once
+ * per request, and cached on `req.permissions`.
+ */
+const knownPermissionCodes = new Set(PERMISSIONS.map(p => p.code))
+
+export const requirePermission = (...codes) => {
+  if (!codes.length) throw new Error('requirePermission needs at least one permission code')
+  const unknown = codes.filter(code => !knownPermissionCodes.has(code))
+  if (unknown.length) throw new Error(`requirePermission: unknown permission ${unknown.join(', ')}`)
+  return asyncHandler(async (req, res, next) => {
+    if (!req.user) {
+      throw new ErrorResponse('Not authorized to access this route', 401)
+    }
+    const primary = catalogPermissionsFor(req.user.role)
+    if (codes.some(code => primary.includes(code))) return next()
+    if (!req.permissions) {
+      req.permissions = new Set(await getUserPermissions(req.user))
+    }
+    if (!codes.some(code => req.permissions.has(code))) {
+      throw new ErrorResponse('You do not have permission to perform this action', 403)
+    }
+    next()
+  })
 }
 
 

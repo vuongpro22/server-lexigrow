@@ -2,18 +2,23 @@ import Essay from '../models/Essay.js'
 import Config from '../models/Config.js'
 import SystemPrompt from '../models/SystemPrompt.js'
 import Class from '../models/Class.js'
+import { findActiveClassForStudent, isEnrolled } from '../services/enrollment.service.js'
 import { processEssayAnalysis, generateTopicsByTheme, runAIHelperService } from '../services/ai.service.js'
 import { awardEssayXp } from '../services/learningXp.service.js'
 import { getIO } from '../services/socket.service.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
+import { assertEnglishEssay } from '../utils/englishLanguageGuard.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import { canAccessEssay, essayVisibilityFilter, buildTeacherEssayScope } from '../utils/essayAccess.js'
 import { reserveDailyEssayQuota, settleDailyEssayQuota } from '../services/aiQuota.js'
 import { createNotification } from '../services/notification.service.js'
+import { userHasRole } from '../services/rbac.service.js'
 
 export function stripHtmlToPlainText(content) {
   if (typeof content !== 'string') return ''
   return content
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/p>/gi, '\n\n')
     .replace(/<\/div>/gi, '\n')
@@ -27,9 +32,14 @@ export function stripHtmlToPlainText(content) {
     .trim()
 }
 
+export function sanitizeEssayTitle(title) {
+  if (typeof title !== 'string') return title
+  return stripHtmlToPlainText(title).replace(/\s+/g, ' ').trim()
+}
+
 /**
  * Helper to validate assignment existence, deadline, and student enrollment in an active class.
- * Ensures the student belongs to Class.students of the assignment's class, and the class is active.
+ * Ensures the student has an active Enrollment in the assignment's class, and the class is active.
  * Throws 404 if assignment not found.
  * Throws 400 if assignment is closed or past due.
  * Throws 403 if student is not enrolled or class is not active.
@@ -51,17 +61,14 @@ async function validateAssignmentForStudent(
   }
 
   const classRef = assign.classId?._id || assign.classId
-  let cls = assign.classId && assign.classId.students ? assign.classId : null
+  let cls = assign.classId && assign.classId.status ? assign.classId : null
   if (!cls) {
     cls = await Class.findById(classRef)
   }
 
-  const isEnrolled =
-    cls &&
-    cls.status === 'active' &&
-    cls.students?.some((s) => (s?._id || s).toString() === userId.toString())
+  const enrolled = Boolean(cls) && cls.status === 'active' && await isEnrolled(cls._id, userId)
 
-  if (!isEnrolled) {
+  if (!enrolled) {
     throw new ErrorResponse('Not authorized: You are not enrolled in the active class for this assignment', 403)
   }
 
@@ -89,9 +96,10 @@ export const createEssay = asyncHandler(async (req, res) => {
     classId = assign.classId?._id || assign.classId
   }
 
+  const cleanTitle = sanitizeEssayTitle(title)
   const cleanContent = stripHtmlToPlainText(content || '')
   const essay = await Essay.create({
-    title,
+    title: cleanTitle,
     content: cleanContent,
     student: req.user._id,
     class: classId || undefined,
@@ -192,7 +200,7 @@ export const updateEssay = asyncHandler(async (req, res) => {
   }
 
   const { title, content, theme } = req.body
-  if (title !== undefined) essay.title = title
+  if (title !== undefined) essay.title = sanitizeEssayTitle(title)
   if (content !== undefined) {
     const cleanContent = stripHtmlToPlainText(content)
     if (cleanContent !== essay.content) {
@@ -268,6 +276,8 @@ export const submitEssay = asyncHandler(async (req, res) => {
     throw new ErrorResponse('Essay must have at least 50 words to submit', 400)
   }
 
+  assertEnglishEssay(essay.content)
+
   const requestId = `essay-submit:${essay._id}:${essay.revisionCounter ?? 0}`
   let quotaReservation
   quotaReservation = await reserveDailyEssayQuota({
@@ -319,7 +329,7 @@ export const submitEssay = asyncHandler(async (req, res) => {
 
     // Fallback: find any class the student belongs to (take first active one)
     if (!teacherId) {
-      const cls = await Class.findOne({ students: req.user._id, status: 'active' }).select('teacher').sort({ updatedAt: -1 })
+      const cls = await findActiveClassForStudent(req.user._id)
       if (cls) teacherId = cls.teacher
     }
 
@@ -459,7 +469,7 @@ export const getSuggestedTopics = asyncHandler(async (req, res) => {
  * @access  Private (teacher only)
  */
 export const requestRevision = asyncHandler(async (req, res) => {
-  if (req.user.role !== 'teacher') {
+  if (!(await userHasRole(req.user, 'teacher'))) {
     throw new ErrorResponse('Not authorized: teachers only', 403)
   }
 

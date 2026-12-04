@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import Class from '../src/models/Class.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 import Assignment from '../src/models/Assignment.js'
 import Essay from '../src/models/Essay.js'
 import ManualFeedback from '../src/models/ManualFeedback.js'
 import { getPendingEssays } from '../src/controllers/feedback.controller.js'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Class.js', () => ({ default: { find: vi.fn() } }))
 vi.mock('../src/models/Assignment.js', () => ({ default: { distinct: vi.fn() } }))
 vi.mock('../src/models/Essay.js', () => ({ default: { find: vi.fn() } }))
@@ -36,9 +38,9 @@ function essayQuery(rows) {
 describe('TEACH-11 pending essay queue', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    Class.find.mockReturnValue(classQuery([
-      { _id: 'class1', students: ['student1'] },
-    ]))
+    resetEnrollments()
+    seedEnrollments('class1', ['student1'])
+    Class.find.mockReturnValue(classQuery([{ _id: 'class1' }]))
     Assignment.distinct.mockResolvedValue(['assignment1'])
   })
 

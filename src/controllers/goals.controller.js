@@ -101,18 +101,25 @@ export const getCurrentGoals = asyncHandler(async (req, res) => {
   let goal = await WeeklyGoal.findOne({ student: req.user._id, weekStart })
 
   if (!goal) {
-    // Auto-create default goals for this week
-    goal = await WeeklyGoal.create({
-      student: req.user._id,
-      weekStart,
-      weekEnd,
-      goals: [
-        { label: 'New Words', target: 20, current: 0, icon: 'dictionary', color: 'primary' },
-        { label: 'Essays Written', target: 3, current: 0, icon: 'edit_note', color: 'secondary' },
-        { label: 'Writing Length (words)', target: 5000, current: 0, icon: 'text_fields', color: 'tertiary' },
-        { label: 'Complexity Score', target: 8, current: 0, icon: 'equalizer', color: 'primary' },
-      ],
-    })
+    // Auto-create default goals for this week; handle concurrent first-visit E11000 race cleanly
+    try {
+      goal = await WeeklyGoal.create({
+        student: req.user._id,
+        weekStart,
+        weekEnd,
+        goals: [
+          { label: 'New Words', target: 20, current: 0, icon: 'dictionary', color: 'primary' },
+          { label: 'Essays Written', target: 3, current: 0, icon: 'edit_note', color: 'secondary' },
+          { label: 'Writing Length (words)', target: 5000, current: 0, icon: 'text_fields', color: 'tertiary' },
+          { label: 'Complexity Score', target: 8, current: 0, icon: 'equalizer', color: 'primary' },
+        ],
+      })
+    } catch (err) {
+      if (err?.code === 11000) {
+        goal = await WeeklyGoal.findOne({ student: req.user._id, weekStart })
+      }
+      if (!goal) throw err
+    }
   }
 
   // Calculate current progress from real data (LEARN-04: only truly learned words)
@@ -138,15 +145,30 @@ export const getCurrentGoals = asyncHandler(async (req, res) => {
     ? validComplexityScores.reduce((sum, val) => sum + val, 0) / validComplexityScores.length
     : 0
 
-  // Update current progress
-  goal.goals = goal.goals.map(g => {
-    if (g.label === 'New Words') return { ...g.toObject(), current: newWordsThisWeek }
-    if (g.label === 'Essays Written') return { ...g.toObject(), current: essaysThisWeek.length }
-    if (g.label.includes('Writing Length')) return { ...g.toObject(), current: totalWordsWritten }
-    if (g.label === 'Complexity Score') return { ...g.toObject(), current: Math.round(avgComplexity * 10) / 10 }
+  const applyProgress = (doc) => doc.goals.map(g => {
+    const obj = typeof g?.toObject === 'function' ? g.toObject() : { ...g }
+    if (obj.label === 'New Words') return { ...obj, current: newWordsThisWeek }
+    if (obj.label === 'Essays Written') return { ...obj, current: essaysThisWeek.length }
+    if (obj.label?.includes('Writing Length')) return { ...obj, current: totalWordsWritten }
+    if (obj.label === 'Complexity Score') return { ...obj, current: Math.round(avgComplexity * 10) / 10 }
     return g
   })
-  await goal.save()
+
+  // Update current progress
+  goal.goals = applyProgress(goal)
+  try {
+    await goal.save()
+  } catch (err) {
+    if (err?.name !== 'VersionError') throw err
+    const latest = await WeeklyGoal.findOne({ student: req.user._id, weekStart })
+    if (latest) {
+      latest.goals = applyProgress(latest)
+      if (typeof latest.save === 'function') {
+        await latest.save().catch(() => {})
+      }
+      goal = latest
+    }
+  }
 
   res.status(200).json({ success: true, data: goal })
 })
@@ -167,12 +189,20 @@ export const createGoals = asyncHandler(async (req, res) => {
 
   const goals = validateGoalsArray(req.body.goals)
 
-  const goal = await WeeklyGoal.create({
-    student: req.user._id,
-    weekStart,
-    weekEnd,
-    goals,
-  })
+  let goal
+  try {
+    goal = await WeeklyGoal.create({
+      student: req.user._id,
+      weekStart,
+      weekEnd,
+      goals,
+    })
+  } catch (err) {
+    if (err?.code === 11000) {
+      throw new ErrorResponse('Goals already exist for this week. Use PUT to update.', 400)
+    }
+    throw err
+  }
 
   res.status(201).json({ success: true, data: goal })
 })

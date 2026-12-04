@@ -1,5 +1,5 @@
 import { Router } from 'express'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import { adminLimiter } from '../middleware/rateLimit.middleware.js'
 import {
   listAIProviders,
@@ -24,7 +24,7 @@ import {
 } from '../controllers/aiProvider.controller.js'
 
 const router = Router()
-router.use(protect, authorize('admin'))
+router.use(protect, requirePermission('ai:configure'))
 router.use(adminLimiter)
 router.get('/', listAIProviders)
 router.post('/', createAIProvider)

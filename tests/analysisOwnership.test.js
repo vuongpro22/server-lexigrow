@@ -3,6 +3,7 @@ import express from 'express'
 import request from 'supertest'
 
 const auth = vi.hoisted(() => ({ user: null }))
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/middleware/auth.middleware.js', () => ({
   protect: (req, res, next) => { req.user = auth.user; next() },
 }))
@@ -20,6 +21,7 @@ vi.mock('../src/services/ai.service.js', () => ({
 import Essay from '../src/models/Essay.js'
 import AIAnalysis from '../src/models/AIAnalysis.js'
 import Class from '../src/models/Class.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 import ParentStudentLink from '../src/models/ParentStudentLink.js'
 import SystemPrompt from '../src/models/SystemPrompt.js'
 import { processEssayAnalysis } from '../src/services/ai.service.js'
@@ -45,6 +47,8 @@ describe('Essay analysis access boundaries', () => {
   let essay
   beforeEach(() => {
     vi.resetAllMocks()
+    resetEnrollments()
+    seedEnrollments('class-1', ['owner-student'])
     auth.user = { _id: 'other-student', role: 'student' }
     essay = {
       _id: 'essay-1', student: 'owner-student', class: 'class-1',

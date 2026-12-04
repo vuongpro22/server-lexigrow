@@ -13,7 +13,7 @@ import {
   getChildEssays,
   getChildVocabulary,
 } from '../controllers/parent.controller.js'
-import { protect, authorize } from '../middleware/auth.middleware.js'
+import { protect, requirePermission } from '../middleware/auth.middleware.js'
 import { rateLimit } from 'express-rate-limit'
 
 const router = Router()
@@ -27,12 +27,12 @@ const linkAttemptLimiter = rateLimit({
 
 router.use(protect)
 
-router.post('/link-code', authorize('student'), createChildLinkCode)
-router.get('/guardians', authorize('student'), getLinkedGuardians)
-router.delete('/guardians/:linkId', authorize('student'), unlinkGuardian)
-router.post('/link', authorize('parent'), linkAttemptLimiter, linkChild)
+router.post('/link-code', requirePermission('guardian:manage'), createChildLinkCode)
+router.get('/guardians', requirePermission('guardian:manage'), getLinkedGuardians)
+router.delete('/guardians/:linkId', requirePermission('guardian:manage'), unlinkGuardian)
+router.post('/link', requirePermission('child:monitor'), linkAttemptLimiter, linkChild)
 
-router.use(authorize('parent'))
+router.use(requirePermission('child:monitor'))
 router.get('/children', getChildren)
 router.delete('/children/:id/link', unlinkChild)
 router.get('/children/:id/progress', getChildProgress)

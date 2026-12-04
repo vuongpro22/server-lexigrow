@@ -12,7 +12,7 @@ vi.mock('../src/controllers/payment.controller.js', () => ({ activatePaidTransac
 
 import { reconcilePendingPayments, schedulePaymentReconciliation } from '../src/services/paymentReconciliation.scheduler.js'
 
-const transaction = { _id: 'tx-1', orderCode: 456, amount: 99000, createdAt: new Date('2026-11-01T00:00:00Z') }
+const transaction = { _id: 'tx-1', orderCode: 456, amount: 99000, currency: 'VND', createdAt: new Date('2026-11-01T00:00:00Z') }
 const query = { sort: vi.fn().mockReturnThis(), limit: vi.fn() }
 
 beforeEach(() => {
@@ -26,21 +26,25 @@ beforeEach(() => {
 
 describe('stale PayOS payment reconciliation', () => {
   it('activates a provider-confirmed paid order through the shared idempotent path', async () => {
-    mocks.getPaymentInfo.mockResolvedValue({ status: 'PAID', amount: 99000, transactions: [{ reference: 'payos-ref' }] })
+    mocks.getPaymentInfo.mockResolvedValue({ status: 'PAID', orderCode: 456, amount: 99000, currency: 'VND', transactions: [{ reference: 'payos-ref' }] })
     const result = await reconcilePendingPayments({ now: new Date('2026-11-02T00:00:00Z') })
     expect(result).toMatchObject({ checked: 1, paid: 1 })
     expect(mocks.transactionFind).toHaveBeenCalledWith(expect.objectContaining({
       status: { $in: ['PENDING', 'ACTIVATING'] },
-      createdAt: { $lte: new Date('2026-11-01T23:30:00Z') },
+      createdAt: { $lte: new Date('2026-11-01T23:55:00Z') },
       $and: expect.any(Array),
     }))
-    expect(mocks.activate).toHaveBeenCalledWith(456, expect.objectContaining({ amount: 99000, reference: 'payos-ref' }))
+    expect(mocks.activate).toHaveBeenCalledWith(
+      456,
+      expect.objectContaining({ amount: 99000, reference: 'payos-ref' }),
+      expect.objectContaining({ source: 'RECONCILE' }),
+    )
   })
 
   it('finds interrupted activations so the worker can resume them after a process restart', async () => {
     mocks.transactionFind.mockReturnValue(query)
     query.limit.mockResolvedValueOnce([{ ...transaction, status: 'ACTIVATING' }])
-    mocks.getPaymentInfo.mockResolvedValue({ status: 'PAID', amount: 99000 })
+    mocks.getPaymentInfo.mockResolvedValue({ status: 'PAID', orderCode: 456, amount: 99000, currency: 'VND' })
 
     const result = await reconcilePendingPayments()
 
@@ -84,7 +88,7 @@ describe('stale PayOS payment reconciliation', () => {
   })
 
   it('dry-run reports expected actions without activating or changing transactions', async () => {
-    mocks.getPaymentInfo.mockResolvedValueOnce({ status: 'PAID', amount: 99000 })
+    mocks.getPaymentInfo.mockResolvedValue({ status: 'PAID', orderCode: 456, amount: 99000, currency: 'VND' })
     const paid = await reconcilePendingPayments({ dryRun: true })
     expect(paid).toMatchObject({ checked: 1, wouldActivate: 1, paid: 0 })
 
@@ -102,7 +106,7 @@ describe('stale PayOS payment reconciliation', () => {
     process.env.PAYMENT_RECONCILIATION_DRY_RUN = 'true'
     try {
       const task = schedulePaymentReconciliation()
-      mocks.getPaymentInfo.mockResolvedValue({ status: 'PAID', amount: 99000 })
+      mocks.getPaymentInfo.mockResolvedValue({ status: 'PAID', orderCode: 456, amount: 99000, currency: 'VND' })
       await task.callback()
       expect(mocks.activate).not.toHaveBeenCalled()
       expect(mocks.transactionUpdate).not.toHaveBeenCalled()

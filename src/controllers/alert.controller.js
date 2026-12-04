@@ -1,6 +1,8 @@
 import Alert from '../models/Alert.js'
+import { getActiveParentIds } from '../services/parentLink.service.js'
 import { createNotification, createManyNotifications } from '../services/notification.service.js'
 import Class from '../models/Class.js'
+import { getRosterMap } from '../services/enrollment.service.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 
@@ -14,12 +16,13 @@ export const getAlerts = asyncHandler(async (req, res) => {
 
   // Find all classes taught by this teacher (with student lists)
   const teacherClasses = await Class.find({ teacher: req.user._id })
-  const studentIds = teacherClasses.flatMap(c => c.students)
+  const rosters = await getRosterMap(teacherClasses.map(c => c._id))
+  const studentIds = [...rosters.values()].flat()
 
   // Build a quick lookup: studentId → { _id, name } of that teacher's class
   const studentToClass = {}
   for (const cls of teacherClasses) {
-    for (const sId of cls.students) {
+    for (const sId of rosters.get(String(cls._id)) || []) {
       studentToClass[sId.toString()] = { _id: cls._id, name: cls.name }
     }
   }
@@ -81,7 +84,7 @@ export const markAsRead = asyncHandler(async (req, res) => {
  */
 export const markAsResolved = asyncHandler(async (req, res) => {
   const alert = await Alert.findOne({ _id: req.params.id, teacher: req.user._id })
-    .populate('student', 'name parents')
+    .populate('student', 'name')
     .populate('class', 'name')
 
   if (!alert) throw new ErrorResponse('Alert not found', 404)
@@ -106,8 +109,9 @@ export const markAsResolved = asyncHandler(async (req, res) => {
     })
 
     // ── 2. Thông báo cho từng Phụ huynh ───────────────────────────────
-    if (student.parents && student.parents.length > 0) {
-      const parentNotifications = student.parents.map((parentId) => ({
+    const parentIds = await getActiveParentIds(student._id)
+    if (parentIds.length > 0) {
+      const parentNotifications = parentIds.map((parentId) => ({
         recipient: parentId,
         sender: teacher._id,
         alert: alert._id,
@@ -131,7 +135,7 @@ export const markAsResolved = asyncHandler(async (req, res) => {
 export const getAlertStats = asyncHandler(async (req, res) => {
   // Find all classes taught by this teacher
   const teacherClasses = await Class.find({ teacher: req.user._id })
-  const studentIds = teacherClasses.flatMap(c => c.students)
+  const studentIds = [...(await getRosterMap(teacherClasses.map(c => c._id))).values()].flat()
 
   const stats = await Alert.aggregate([
     { $match: { teacher: req.user._id, student: { $in: studentIds }, isResolved: false } },

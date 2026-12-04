@@ -4,6 +4,10 @@ import request from 'supertest'
 
 const mocks = vi.hoisted(() => ({ findOne: vi.fn(), create: vi.fn(), getToken: vi.fn(), verifyIdToken: vi.fn() }))
 vi.mock('../src/models/User.js', () => ({ default: { findOne: mocks.findOne, create: mocks.create } }))
+// A new parent has no active links yet, so the response carries children: [].
+vi.mock('../src/models/ParentStudentLink.js', () => ({
+  default: { find: vi.fn(() => ({ select() { return this }, lean: async () => [] })) },
+}))
 vi.mock('google-auth-library', () => ({ OAuth2Client: class {
   getToken(...args) { return mocks.getToken(...args) }
   verifyIdToken(...args) { return mocks.verifyIdToken(...args) }
@@ -34,7 +38,7 @@ describe('Google teacher approval', () => {
   it('creates a pending teacher without issuing a session', async () => {
     const res = await request(app).post('/api/auth/google').send({ code: 'code', role: 'teacher' })
     expect(res.status).toBe(202)
-    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ role: 'teacher', accountStatus: 'pending_approval', isVerified: true }))
+    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ role: 'teacher', accountStatus: 'pending_approval' }))
     expect(res.body.pendingApproval).toBe(true)
     expect(res.body.user).toBeUndefined()
     expect(res.body.token).toBeUndefined()

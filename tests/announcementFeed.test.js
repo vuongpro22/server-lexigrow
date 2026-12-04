@@ -22,6 +22,7 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = { _id: 'user_1', role: 'teacher' }
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
   optionalAuth: (req, res, next) => {
     if (req.headers.authorization === 'Bearer student-token') {

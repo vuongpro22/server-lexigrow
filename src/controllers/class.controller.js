@@ -12,9 +12,24 @@ import Alert from '../models/Alert.js'
 import { escapeRegex } from '../utils/escapeRegex.js'
 import { foldedSearchRegex } from '../utils/foldDiacritics.js'
 import mongoose from 'mongoose'
+import { isKnownStandaloneTopology, isStandaloneTransactionError } from '../utils/mongoTransaction.js'
 import { assertClassCapacity } from '../services/classQuota.service.js'
 import { assertStudentCapacity, getTeacherStudentQuota } from '../services/studentQuota.service.js'
 import { withTeacherQuotaLock } from '../services/teacherQuotaLock.service.js'
+import { userHasRole, userIdsWithGrantedRole } from '../services/rbac.service.js'
+import {
+  attachRoster,
+  deleteClassEnrollments,
+  enroll,
+  getActiveStudentIds,
+  getClassIdsForStudent,
+  isEnrolled,
+  isPending,
+  rejectRequest,
+  requestJoin,
+  studentClassFilter,
+  withdraw,
+} from '../services/enrollment.service.js'
 
 const ensureClassCanBeDeleted = async (classId) => {
   const [assignments, essays, alerts] = await Promise.all([
@@ -37,6 +52,7 @@ const detachClassReferences = async (classId) => {
     Essay.updateMany({ class: classId }, { $set: { class: null } }),
     Assignment.updateMany({ classId }, { $set: { classId: null } }),
     Alert.updateMany({ class: classId }, { $set: { class: null } }),
+    deleteClassEnrollments(classId),
   ])
 }
 
@@ -85,7 +101,7 @@ export const createClass = asyncHandler(async (req, res) => {
 
   await logAction(req.user._id, 'CREATE_CLASS', 'Class', cls._id, { name })
 
-  res.status(201).json({ success: true, data: cls })
+  res.status(201).json({ success: true, data: await attachRoster(cls) })
 })
 
 /**
@@ -94,23 +110,26 @@ export const createClass = asyncHandler(async (req, res) => {
  * @access  Private (teacher)
  */
 export const getClasses = asyncHandler(async (req, res) => {
-  const query = req.user.role === 'teacher'
-    ? { teacher: req.user._id }
-    : { students: req.user._id }
+  const isTeacher = await userHasRole(req.user, 'teacher')
+  const isStudent = await userHasRole(req.user, 'student')
+  const query = isTeacher && isStudent
+    ? { $or: [{ teacher: req.user._id }, await studentClassFilter(req.user._id)] }
+    : isTeacher
+      ? { teacher: req.user._id }
+      : await studentClassFilter(req.user._id)
 
   if (req.query.status) {
     query.status = req.query.status
   }
 
   const classes = await Class.find(query)
-    .populate('students', 'name email englishLevel')
     .populate('teacher', 'name email')
     .sort({ createdAt: -1 })
+  const withRoster = await attachRoster(classes, { populate: 'name email englishLevel' })
 
   // Enrich with metrics
-  const enriched = await Promise.all(classes.map(async (cls) => {
-    const classObj = cls.toObject()
-    const studentIds = cls.students.map(s => s._id)
+  const enriched = await Promise.all(withRoster.map(async (classObj) => {
+    const studentIds = classObj.students.map(s => s._id)
 
     // Calculate avg TTR
     if (studentIds.length > 0) {
@@ -137,27 +156,22 @@ export const getClasses = asyncHandler(async (req, res) => {
  * @access  Private (teacher)
  */
 export const getClassDetail = asyncHandler(async (req, res) => {
-  let cls = await Class.findById(req.params.id)
-    .populate('students', 'name email englishLevel')
-    .populate('pendingStudents', 'name email englishLevel')
+  const doc = await Class.findById(req.params.id)
 
-  if (!cls) {
+  if (!doc) {
     throw new ErrorResponse('Class not found', 404)
   }
 
-  if (cls.teacher.toString() !== req.user._id.toString()) {
+  if (doc.teacher.toString() !== req.user._id.toString()) {
     throw new ErrorResponse('Not authorized', 403)
   }
 
   // Generate class code dynamically for legacy classes
-  if (!cls.code) {
-    cls.code = await getUniqueClassCode()
-    await cls.save()
-    // Re-query to get populated document
-    cls = await Class.findById(req.params.id)
-      .populate('students', 'name email englishLevel')
-      .populate('pendingStudents', 'name email englishLevel')
+  if (!doc.code) {
+    doc.code = await getUniqueClassCode()
+    await doc.save()
   }
+  const cls = await attachRoster(doc, { populate: 'name email englishLevel', pending: true })
 
   // Get per-student metrics — classify using canonical studentStatus service
   // so that status is consistent with Dashboard and Student Analytics views.
@@ -211,7 +225,7 @@ export const getClassDetail = asyncHandler(async (req, res) => {
   res.status(200).json({
     success: true,
     data: {
-      ...cls.toObject(),
+      ...cls,
       roster,
       metrics: {
         avgWordsPerEssay,
@@ -240,7 +254,7 @@ export const updateClass = asyncHandler(async (req, res) => {
 
     if (status === 'active' && cls.status !== 'active') {
       await assertClassCapacity(cls.teacher, { excludeClassId: cls._id })
-      await assertStudentCapacity({ teacher: cls.teacher, status: 'active' }, cls.students)
+      await assertStudentCapacity({ teacher: cls.teacher, status: 'active' }, await getActiveStudentIds(cls._id))
     }
     if (name) cls.name = name
     if (description !== undefined) cls.description = description
@@ -250,7 +264,7 @@ export const updateClass = asyncHandler(async (req, res) => {
   })
 
   await logAction(req.user._id, 'UPDATE_CLASS', 'Class', cls._id, { name: cls.name, status: cls.status })
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls) })
 })
 
 /**
@@ -288,10 +302,14 @@ export const addStudent = asyncHandler(async (req, res) => {
   if (cls.teacher.toString() !== req.user._id.toString()) throw new ErrorResponse('Not authorized', 403)
   if (cls.status === 'archived') throw new ErrorResponse('Cannot add students to an archived class', 400)
 
-  const student = await User.findOne({ email: req.body.email, role: 'student', accountStatus: 'active' })
+  const grantedStudentIds = await userIdsWithGrantedRole(['student'])
+  const studentRoleClause = grantedStudentIds.length
+    ? { $or: [{ role: 'student' }, { _id: { $in: grantedStudentIds } }] }
+    : { role: 'student' }
+  const student = await User.findOne({ email: req.body.email, accountStatus: 'active', ...studentRoleClause })
   if (!student) throw new ErrorResponse('Student not found with that email', 404)
 
-  if (cls.students.some(id => id.toString() === student._id.toString())) {
+  if (await isEnrolled(cls._id, student._id)) {
     throw new ErrorResponse('Student already in this class', 400)
   }
 
@@ -300,13 +318,11 @@ export const addStudent = asyncHandler(async (req, res) => {
     if (!current) throw new ErrorResponse('Class not found', 404)
     if (current.teacher.toString() !== req.user._id.toString()) throw new ErrorResponse('Not authorized', 403)
     if (current.status === 'archived') throw new ErrorResponse('Cannot add students to an archived class', 400)
-    if (current.students.some(id => id.toString() === student._id.toString())) {
+    if (await isEnrolled(current._id, student._id)) {
       throw new ErrorResponse('Student already in this class', 400)
     }
     await assertStudentCapacity(current, [student._id])
-    current.students.push(student._id)
-    current.pendingStudents = current.pendingStudents.filter(id => id.toString() !== student._id.toString())
-    await current.save()
+    await enroll(current._id, student._id, { approvedBy: req.user._id })
     cls = current
   })
 
@@ -326,7 +342,7 @@ export const addStudent = asyncHandler(async (req, res) => {
     console.error('Failed to send class join notification:', err)
   }
 
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls) })
 })
 
 /**
@@ -343,13 +359,12 @@ export const removeStudent = asyncHandler(async (req, res) => {
     cls = await Class.findById(req.params.id)
     if (!cls) throw new ErrorResponse('Class not found', 404)
     if (cls.teacher.toString() !== req.user._id.toString()) throw new ErrorResponse('Not authorized', 403)
-    cls.students = cls.students.filter(s => s.toString() !== req.params.studentId)
-    await cls.save()
+    await withdraw(cls._id, req.params.studentId, { statuses: ['active'] })
   })
 
   await logAction(req.user._id, 'REMOVE_STUDENT', 'Class', cls._id, { studentId: req.params.studentId, className: cls.name })
 
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls) })
 })
 
 /**
@@ -375,10 +390,8 @@ export const getAdminClasses = asyncHandler(async (req, res) => {
     .skip((page - 1) * limit)
     .limit(limit)
 
-  const enriched = classes.map(cls => {
-    const classObj = cls.toObject()
-    classObj.studentCount = cls.students ? cls.students.length : 0
-    classObj.teacherMissing = !cls.teacher || cls.teacher.accountStatus === 'deleted'
+  const enriched = (await attachRoster(classes)).map(classObj => {
+    classObj.teacherMissing = !classObj.teacher || classObj.teacher.accountStatus === 'deleted'
     return classObj
   })
 
@@ -395,7 +408,7 @@ export const getAdminClassOptions = asyncHandler(async (req, res) => {
 })
 
 export const getAdminStudentClasses = asyncHandler(async (req, res) => {
-  const classes = await Class.find({ students: req.params.studentId, status: 'active' }).select('name').lean()
+  const classes = await Class.find(await studentClassFilter(req.params.studentId, { status: 'active' })).select('name').lean()
   res.status(200).json({ success: true, data: classes })
 })
 
@@ -410,7 +423,7 @@ export const forceEnrollStudent = asyncHandler(async (req, res) => {
   if (cls.status === 'archived') throw new ErrorResponse('Cannot enroll students into an archived class', 400)
 
   const student = await User.findById(req.body.studentId)
-  if (!student || student.role !== 'student' || student.accountStatus !== 'active') {
+  if (!student || !(await userHasRole(student, 'student')) || student.accountStatus !== 'active') {
     throw new ErrorResponse('Student not found', 404)
   }
   const ownerId = String(cls.teacher)
@@ -420,13 +433,11 @@ export const forceEnrollStudent = asyncHandler(async (req, res) => {
     if (!cls) throw new ErrorResponse('Class not found', 404)
     if (String(cls.teacher) !== ownerId) throw new ErrorResponse('Class ownership changed; reload and retry.', 409, 'CLASS_OWNER_CHANGED')
     if (cls.status === 'archived') throw new ErrorResponse('Cannot enroll students into an archived class', 400)
-    if (cls.students.some(id => id.toString() === student._id.toString())) {
+    if (await isEnrolled(cls._id, student._id)) {
       throw new ErrorResponse('Student already in this class', 400)
     }
     await assertStudentCapacity(cls, [student._id])
-    cls.students.push(student._id)
-    cls.pendingStudents = cls.pendingStudents.filter(id => id.toString() !== student._id.toString())
-    await cls.save()
+    await enroll(cls._id, student._id, { approvedBy: req.user._id })
   })
 
   await logAction(req.user._id, 'FORCE_ENROLL_STUDENT', 'Class', cls._id, {
@@ -435,15 +446,21 @@ export const forceEnrollStudent = asyncHandler(async (req, res) => {
     className: cls.name,
   })
 
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls) })
 })
+
+// An active user who teaches, as primary role or as a granted extra role.
+async function findActiveTeacher(userId) {
+  const user = await User.findOne({ _id: userId, accountStatus: 'active' })
+  return user && await userHasRole(user, 'teacher') ? user : null
+}
 
 export const updateClassByAdmin = asyncHandler(async (req, res) => {
   let cls = await Class.findById(req.params.id)
   if (!cls) throw new ErrorResponse('Class not found', 404)
   const { name, description, schedule, teacherId } = req.body
   const requestedTeacher = teacherId !== undefined
-    ? await User.findOne({ _id: teacherId, role: 'teacher', accountStatus: 'active' })
+    ? await findActiveTeacher(teacherId)
     : null
   if (teacherId !== undefined && !requestedTeacher) throw new ErrorResponse('Active teacher not found', 400)
 
@@ -456,7 +473,7 @@ export const updateClassByAdmin = asyncHandler(async (req, res) => {
     }
 
     if (teacherId !== undefined) {
-      const teacher = await User.findOne({ _id: teacherId, role: 'teacher', accountStatus: 'active' })
+      const teacher = await findActiveTeacher(teacherId)
       if (!teacher) throw new ErrorResponse('Active teacher not found', 400)
       if (cls.status === 'active' && String(cls.teacher) !== String(teacher._id)) {
         // The admin is moving a class onto someone else. Quota errors here say
@@ -472,7 +489,7 @@ export const updateClassByAdmin = asyncHandler(async (req, res) => {
         }
         try {
           await assertClassCapacity(teacher._id)
-          await assertStudentCapacity({ teacher: teacher._id, status: 'active' }, cls.students)
+          await assertStudentCapacity({ teacher: teacher._id, status: 'active' }, await getActiveStudentIds(cls._id))
         } catch (quotaError) {
           if (quotaError.statusCode !== 403) throw quotaError
           throw new ErrorResponse(`Không thể gán lớp cho "${teacher.name}": ${quotaError.message}`, 403, 'TEACHER_QUOTA_EXCEEDED')
@@ -487,7 +504,7 @@ export const updateClassByAdmin = asyncHandler(async (req, res) => {
   })
 
   await logAction(req.user._id, 'ADMIN_UPDATE_CLASS', 'Class', cls._id, { name: cls.name, teacher: cls.teacher })
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls) })
 })
 
 /**
@@ -507,15 +524,11 @@ export const forceUnenrollStudent = asyncHandler(async (req, res) => {
     cls = await Class.findById(req.params.id)
     if (!cls) throw new ErrorResponse('Class not found', 404)
     if (String(cls.teacher) !== ownerId) throw new ErrorResponse('Class ownership changed; reload and retry.', 409, 'CLASS_OWNER_CHANGED')
-    const isMember = id => String(id) === studentId
-    const enrolled = (cls.students || []).some(isMember)
-    const pending = (cls.pendingStudents || []).some(isMember)
+    if (!mongoose.isValidObjectId(studentId)) throw new ErrorResponse('Student is not in this class', 404)
     // Reporting success (and auditing a removal) for a student who was never
     // here hides a stale roster or a wrong pick from the admin.
-    if (!enrolled && !pending) throw new ErrorResponse('Student is not in this class', 404)
-    cls.students = (cls.students || []).filter(id => !isMember(id))
-    cls.pendingStudents = (cls.pendingStudents || []).filter(id => !isMember(id))
-    await cls.save()
+    const removed = await withdraw(cls._id, studentId)
+    if (!removed) throw new ErrorResponse('Student is not in this class', 404)
   })
 
   await logAction(req.user._id, 'FORCE_UNENROLL_STUDENT', 'Class', cls._id, {
@@ -523,7 +536,7 @@ export const forceUnenrollStudent = asyncHandler(async (req, res) => {
     className: cls.name,
   })
 
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls) })
 })
 
 /**
@@ -542,7 +555,7 @@ export const transferStudent = asyncHandler(async (req, res) => {
   }
 
   const student = await User.findById(studentId).select('name email role accountStatus')
-  if (!student || student.role !== 'student' || student.accountStatus !== 'active') {
+  if (!student || !(await userHasRole(student, 'student')) || student.accountStatus !== 'active') {
     throw new ErrorResponse('Student not found', 404)
   }
 
@@ -561,39 +574,32 @@ export const transferStudent = asyncHandler(async (req, res) => {
       throw new ErrorResponse('Class ownership changed; reload and retry.', 409, 'CLASS_OWNER_CHANGED')
     }
     if (toClass.status === 'archived') throw new ErrorResponse('Cannot transfer students into an archived class', 400)
-    if (fromClass && !fromClass.students.some(id => id.toString() === studentId.toString())) {
+    if (fromClass && !(await isEnrolled(fromClass._id, studentId))) {
       throw new ErrorResponse('Student is not in the source class', 400)
     }
 
-    const wasInTarget = toClass.students.some(id => id.toString() === studentId.toString())
+    const wasInTarget = await isEnrolled(toClass._id, studentId)
     // Moving into a class the student already attends would only drop them
     // from the source while the admin is told they were transferred.
     if (wasInTarget) throw new ErrorResponse('Student is already in the target class', 409, 'STUDENT_ALREADY_IN_CLASS')
     await assertStudentCapacity(toClass, [studentId])
+    // Without a source the admin only saw the student's active classes
+    // (getAdminStudentClasses), so only those may be vacated. Archived rosters
+    // are history and must keep the student.
+    const sourceClassIds = fromClass
+      ? [fromClass._id]
+      : (await Class.find({
+        _id: { $in: await getClassIdsForStudent(studentId), $ne: toClass._id },
+        status: 'active',
+      }).distinct('_id'))
     const move = async session => {
-      const add = () => session
-        ? Class.updateOne({ _id: toClassId }, { $addToSet: { students: studentId }, $pull: { pendingStudents: studentId } }, { session })
-        : Class.updateOne({ _id: toClassId }, { $addToSet: { students: studentId }, $pull: { pendingStudents: studentId } })
-      await add()
+      await enroll(toClass._id, studentId, { approvedBy: req.user._id, session })
       try {
-        if (fromClass) {
-          const filter = { _id: fromClassId }
-          const update = { $pull: { students: studentId } }
-          if (session) await Class.updateOne(filter, update, { session })
-          else await Class.updateOne(filter, update)
-        } else {
-          // Without a source the admin only saw the student's active classes
-          // (getAdminStudentClasses), so only those may be vacated. Archived
-          // rosters are history and must keep the student.
-          const filter = { students: studentId, _id: { $ne: toClassId }, status: 'active' }
-          const update = { $pull: { students: studentId } }
-          if (session) await Class.updateMany(filter, update, { session })
-          else await Class.updateMany(filter, update)
-        }
+        await withdraw(sourceClassIds, studentId, { statuses: ['active'], session })
       } catch (error) {
-        if (!session && !wasInTarget) {
+        if (!session) {
           try {
-            await Class.updateOne({ _id: toClassId }, { $pull: { students: studentId } })
+            await withdraw(toClass._id, studentId, { statuses: ['active'] })
           } catch (rollbackError) {
             error.rollbackError = rollbackError
           }
@@ -603,16 +609,13 @@ export const transferStudent = asyncHandler(async (req, res) => {
     }
 
     let movedTransactionally = false
-    if (mongoose.connection.readyState === 1) {
+    if (mongoose.connection.readyState === 1 && !isKnownStandaloneTopology()) {
       const session = await mongoose.startSession()
       try {
         await session.withTransaction(() => move(session))
         movedTransactionally = true
       } catch (error) {
-        // A standalone mongod reports this at session start, before any
-        // transaction runs, so the message match is the only signal.
-        const unsupported = error.code === 20 || /Transaction numbers are only allowed|Transaction is not supported|does not support retryable writes/.test(error.message || '')
-        if (!unsupported) throw error
+        if (!isStandaloneTransactionError(error)) throw error
       } finally {
         await session.endSession()
       }
@@ -648,7 +651,7 @@ export const archiveClassByAdmin = asyncHandler(async (req, res) => {
   })
   await logAction(req.user._id, 'ADMIN_ARCHIVE_CLASS', 'Class', cls._id, { name: cls.name })
 
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls) })
 })
 
 export const restoreClassByAdmin = asyncHandler(async (req, res) => {
@@ -660,17 +663,17 @@ export const restoreClassByAdmin = asyncHandler(async (req, res) => {
     cls = await Class.findById(req.params.id)
     if (!cls) throw new ErrorResponse('Class not found', 404)
     if (String(cls.teacher) !== ownerId) throw new ErrorResponse('Class ownership changed; reload and retry.', 409, 'CLASS_OWNER_CHANGED')
-    const teacher = await User.findOne({ _id: cls.teacher, role: 'teacher', accountStatus: 'active' })
+    const teacher = await findActiveTeacher(cls.teacher)
     if (!teacher) throw new ErrorResponse('Assign an active teacher before restoring this class', 409)
     if (cls.status !== 'active') {
       await assertClassCapacity(teacher._id, { excludeClassId: cls._id })
-      await assertStudentCapacity({ teacher: teacher._id, status: 'active' }, cls.students)
+      await assertStudentCapacity({ teacher: teacher._id, status: 'active' }, await getActiveStudentIds(cls._id))
     }
     cls.status = 'active'
     await cls.save()
   })
   await logAction(req.user._id, 'ADMIN_RESTORE_CLASS', 'Class', cls._id, { name: cls.name })
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls) })
 })
 
 /**
@@ -703,13 +706,12 @@ export const deleteClassByAdmin = asyncHandler(async (req, res) => {
 export const getAdminClassDetail = asyncHandler(async (req, res) => {
   const cls = await Class.findById(req.params.id)
     .populate('teacher', 'name email')
-    .populate('students', 'name email englishLevel')
 
   if (!cls) {
     throw new ErrorResponse('Class not found', 404)
   }
 
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls, { populate: 'name email englishLevel' }) })
 })
 
 /**
@@ -719,7 +721,6 @@ export const getAdminClassDetail = asyncHandler(async (req, res) => {
  */
 export const getStudentClassDetail = asyncHandler(async (req, res) => {
   const cls = await Class.findById(req.params.id)
-    .populate('students', 'name email englishLevel')
     .populate('teacher', 'name email')
 
   if (!cls) {
@@ -727,12 +728,11 @@ export const getStudentClassDetail = asyncHandler(async (req, res) => {
   }
 
   // Verify the student is enrolled in this class
-  const isEnrolled = cls.students.some(s => s._id.toString() === req.user._id.toString())
-  if (!isEnrolled) {
+  if (!(await isEnrolled(cls._id, req.user._id))) {
     throw new ErrorResponse('Not authorized to access this class', 403)
   }
 
-  res.status(200).json({ success: true, data: cls })
+  res.status(200).json({ success: true, data: await attachRoster(cls, { populate: 'name email englishLevel' }) })
 })
 
 /**
@@ -749,13 +749,23 @@ export const getAdminUsers = asyncHandler(async (req, res) => {
 
   const page = Math.max(1, parseInt(req.query.page, 10) || 1)
   const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 100))
-  const filter = { role, accountStatus: 'active' }
+  const grantedIds = await userIdsWithGrantedRole([role])
+  const roleClause = grantedIds.length ? { $or: [{ role }, { _id: { $in: grantedIds } }] } : { role }
+  const filter = { ...roleClause, accountStatus: 'active' }
 
   // Accent-insensitive search: "pham"/"pha" must find "Phạm". The folded regex
   // expands each letter to its accented variants, so MongoDB filters and pages
   // instead of this handler loading every user of the role.
   const searchRegex = foldedSearchRegex(req.query.search)
-  if (searchRegex) filter.$or = [{ name: searchRegex }, { email: searchRegex }]
+  if (searchRegex) {
+    const searchClause = { $or: [{ name: searchRegex }, { email: searchRegex }] }
+    if (filter.$or) {
+      delete filter.$or
+      filter.$and = [roleClause, searchClause]
+    } else {
+      filter.$or = searchClause.$or
+    }
+  }
   const [users, total] = await Promise.all([
     User.find(filter).select('name email englishLevel').sort({ name: 1 })
       .skip((page - 1) * limit).limit(limit).lean(),
@@ -784,14 +794,12 @@ export const joinClassByCode = asyncHandler(async (req, res) => {
   }
 
   // Check if student is already enrolled
-  const isEnrolled = cls.students.some(s => s.toString() === req.user._id.toString())
-  if (isEnrolled) {
+  if (await isEnrolled(cls._id, req.user._id)) {
     throw new ErrorResponse('Bạn đã là thành viên của lớp này.', 400)
   }
 
   // Check if request is already pending
-  const isPending = cls.pendingStudents?.some(s => s.toString() === req.user._id.toString())
-  if (isPending) {
+  if (await isPending(cls._id, req.user._id)) {
     throw new ErrorResponse('Yêu cầu vào lớp của bạn đang chờ giáo viên duyệt.', 400)
   }
 
@@ -810,7 +818,9 @@ export const joinClassByCode = asyncHandler(async (req, res) => {
     throw err
   }
 
-  await Class.updateOne({ _id: cls._id }, { $addToSet: { pendingStudents: req.user._id } })
+  if ((await requestJoin(cls._id, req.user._id)) === false) {
+    throw new ErrorResponse('Bạn đã là thành viên của lớp này.', 400)
+  }
 
   // Create audit log and notification for teacher
   await logAction(req.user._id, 'JOIN_REQUEST_SENT', 'Class', cls._id, { className: cls.name })
@@ -835,7 +845,7 @@ export const joinClassByCode = asyncHandler(async (req, res) => {
  * @access  Private (student)
  */
 export const getMyPendingClasses = asyncHandler(async (req, res) => {
-  const classes = await Class.find({ pendingStudents: req.user._id })
+  const classes = await Class.find({ _id: { $in: await getClassIdsForStudent(req.user._id, { status: 'pending' }) } })
     .populate('teacher', 'name email')
     .select('name description teacher')
   res.status(200).json({ success: true, count: classes.length, data: classes })
@@ -872,15 +882,14 @@ export const handleJoinRequest = asyncHandler(async (req, res) => {
     if (action === 'approve' && cls.status === 'archived') {
       throw new ErrorResponse('Cannot approve join requests for an archived class', 400)
     }
-    const isPending = cls.pendingStudents?.some(s => s.toString() === studentId.toString())
-    if (!isPending) throw new ErrorResponse('Student join request not found in pending list', 404)
+    if (!(await isPending(cls._id, studentId))) throw new ErrorResponse('Student join request not found in pending list', 404)
 
-    if (action === 'approve') await assertStudentCapacity(cls, [studentId])
-    cls.pendingStudents = cls.pendingStudents.filter(s => s.toString() !== studentId.toString())
-    if (action === 'approve' && !cls.students.some(id => id.toString() === studentId.toString())) {
-      cls.students.push(studentId)
+    if (action === 'approve') {
+      await assertStudentCapacity(cls, [studentId])
+      await enroll(cls._id, studentId, { approvedBy: req.user._id })
+    } else {
+      await rejectRequest(cls._id, studentId)
     }
-    await cls.save()
   })
 
   if (action === 'approve') {

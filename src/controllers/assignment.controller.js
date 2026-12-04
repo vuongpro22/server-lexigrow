@@ -1,5 +1,7 @@
 import Assignment from '../models/Assignment.js'
 import Class from '../models/Class.js'
+import { getActiveStudentIds, getClassIdsForStudent, getRosterMap, isEnrolled } from '../services/enrollment.service.js'
+import { userHasRole } from '../services/rbac.service.js'
 import Essay from '../models/Essay.js'
 import LearningSession from '../models/LearningSession.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
@@ -77,8 +79,9 @@ export const createAssignment = asyncHandler(async (req, res) => {
   })
 
   // Send real-time notifications to all students in the class
-  if (cls.students && cls.students.length > 0) {
-    const notifications = cls.students.map(studentId => ({
+  const classStudentIds = await getActiveStudentIds(cls._id)
+  if (classStudentIds.length > 0) {
+    const notifications = classStudentIds.map(studentId => ({
       recipient: studentId,
       sender: req.user._id,
       title: 'Bài tập mới',
@@ -110,20 +113,17 @@ export const getAssignmentsByClass = asyncHandler(async (req, res) => {
     const cls = await Class.findById(classId)
     if (!cls) throw new ErrorResponse('Class not found', 404)
 
-    if (req.user.role === 'teacher') {
-      if (cls.teacher.toString() !== req.user._id.toString()) {
-        throw new ErrorResponse('Not authorized to view assignments for this class', 403)
-      }
-    } else if (req.user.role === 'student') {
-      const isEnrolled = cls.students?.some(studentId => studentId.toString() === req.user._id.toString())
-      if (!isEnrolled) {
-        throw new ErrorResponse('Not authorized to view assignments for this class', 403)
-      }
+    const isTeacher = await userHasRole(req.user, 'teacher')
+    const isStudent = await userHasRole(req.user, 'student')
+    const ownsClass = isTeacher && cls.teacher.toString() === req.user._id.toString()
+    const enrolledInClass = !ownsClass && isStudent && await isEnrolled(cls._id, req.user._id)
+    if (!ownsClass && !enrolledInClass) {
+      throw new ErrorResponse('Not authorized to view assignments for this class', 403)
     }
     query.classId = classId
   } else {
     // If no classId provided, allow teachers to view all their assignments
-    if (req.user.role === 'teacher') {
+    if (await userHasRole(req.user, 'teacher')) {
       query.teacher = req.user._id
     } else {
       throw new ErrorResponse('Please provide a classId query parameter', 400)
@@ -131,7 +131,7 @@ export const getAssignmentsByClass = asyncHandler(async (req, res) => {
   }
 
   const assignments = await Assignment.find(query)
-    .populate('classId', 'name code students')
+    .populate('classId', 'name code')
     .sort({ createdAt: -1 })
 
   // Calculate submission counts for each assignment
@@ -163,8 +163,16 @@ export const getAssignmentsByClass = asyncHandler(async (req, res) => {
     })
   }
 
+  const rosterMap = await getRosterMap(
+    [...new Set(assignments.map(a => String(a.classId?._id || a.classId || '')).filter(Boolean))]
+  )
   const data = assignments.map(a => {
     const obj = a.toObject({ virtuals: true })
+    if (obj.classId && typeof obj.classId === 'object' && obj.classId._id) {
+      const roster = rosterMap.get(String(obj.classId._id)) || []
+      obj.classId.students = roster
+      obj.classId.studentCount = roster.length
+    }
     obj.submissionCount = submissionsCountMap[a._id.toString()] || 0
     return obj
   })
@@ -179,8 +187,7 @@ export const getAssignmentsByClass = asyncHandler(async (req, res) => {
  */
 export const getAssignmentInbox = asyncHandler(async (req, res) => {
   // Step 1: Find all classes the student is enrolled in
-  const enrolledClasses = await Class.find({ students: req.user._id }).select('_id')
-  const classIds = enrolledClasses.map(c => c._id)
+  const classIds = await getClassIdsForStudent(req.user._id)
 
   if (classIds.length === 0) {
     return res.status(200).json({ success: true, count: 0, data: [] })
@@ -205,7 +212,7 @@ export const getAssignmentInbox = asyncHandler(async (req, res) => {
  */
 export const getAssignmentById = asyncHandler(async (req, res) => {
   const assignment = await Assignment.findById(req.params.id)
-    .populate('classId', 'name students')
+    .populate('classId', 'name')
     .populate('teacher', 'name')
 
   if (!assignment) throw new ErrorResponse('Assignment not found', 404)
@@ -214,13 +221,31 @@ export const getAssignmentById = asyncHandler(async (req, res) => {
   if (req.user.role === 'teacher') {
     await assertAssignmentClassAccess(assignment, req.user._id)
   } else if (req.user.role === 'student') {
-    // Student must be enrolled in the assignment's class
-    const cls = await Class.findById(assignment.classId._id)
-    const isEnrolled = cls?.students?.some(s => s.toString() === req.user._id.toString())
-    if (!isEnrolled) throw new ErrorResponse('Not authorized', 403)
+    // Student must be enrolled in the assignment's class (or own it via a teacher grant)
+    const classId = assignment.classId?._id || assignment.classId
+    if (!(await isEnrolled(classId, req.user._id))) {
+      if (await userHasRole(req.user, 'teacher')) {
+        await assertAssignmentClassAccess(assignment, req.user._id)
+      } else {
+        throw new ErrorResponse('Not authorized', 403)
+      }
+    }
+  } else if (await userHasRole(req.user, 'teacher')) {
+    await assertAssignmentClassAccess(assignment, req.user._id)
+  } else if (await userHasRole(req.user, 'student')) {
+    const classId = assignment.classId?._id || assignment.classId
+    if (!(await isEnrolled(classId, req.user._id))) throw new ErrorResponse('Not authorized', 403)
+  } else {
+    throw new ErrorResponse('Not authorized', 403)
   }
 
-  res.status(200).json({ success: true, data: assignment })
+  const data = assignment.toObject({ virtuals: true })
+  if (data.classId && typeof data.classId === 'object' && data.classId._id) {
+    data.classId.students = await getActiveStudentIds(data.classId._id)
+    data.classId.studentCount = data.classId.students.length
+  }
+
+  res.status(200).json({ success: true, data })
 })
 
 /**
@@ -253,8 +278,9 @@ export const updateAssignment = asyncHandler(async (req, res) => {
 
   // Send real-time notifications to all students in the class about the update
   const cls = await Class.findById(assignment.classId)
-  if (cls && cls.students && cls.students.length > 0) {
-    const notifications = cls.students.map(studentId => ({
+  const updatedClassStudentIds = cls ? await getActiveStudentIds(cls._id) : []
+  if (updatedClassStudentIds.length > 0) {
+    const notifications = updatedClassStudentIds.map(studentId => ({
       recipient: studentId,
       sender: req.user._id,
       title: 'Bài tập đã được cập nhật',

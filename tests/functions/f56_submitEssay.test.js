@@ -1,6 +1,8 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest'
+import { resetEnrollments, seedEnrollments } from '../helpers/fakeEnrollment.js'
 import { createMockContext } from './testHelper.js'
 
+vi.mock('../../src/models/Enrollment.js', async () => (await import('../helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../../src/config/db.js', () => ({
   default: vi.fn().mockImplementation(() => Promise.resolve())
 }))
@@ -58,6 +60,7 @@ import { submitEssay } from '../../src/controllers/essay.controller.js'
 describe('F56: Submit Essay (submitEssay)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    resetEnrollments()
   })
 
   it('UTCID01 (N): should successfully submit an essay with >= 50 words', async () => {
@@ -224,10 +227,10 @@ describe('F56: Submit Essay (submitEssay)', () => {
       dueDate: new Date(Date.now() + 86400000),
       classId: 'class_ext',
     })
+    seedEnrollments('class_ext', ['some_other_student'])
     Class.findById.mockResolvedValue({
       _id: 'class_ext',
       status: 'active',
-      students: ['some_other_student'],
     })
 
     const { req, res, next } = createMockContext({
@@ -260,11 +263,11 @@ describe('F56: Submit Essay (submitEssay)', () => {
       dueDate: new Date(Date.now() + 86400000),
       classId: 'class_valid_7',
     })
+    seedEnrollments('class_valid_7', ['student_1'])
     Class.findById.mockImplementation((id) => {
       const doc = {
         _id: id,
         status: 'active',
-        students: ['student_1'],
         teacher: 'teacher_1',
       }
       return {

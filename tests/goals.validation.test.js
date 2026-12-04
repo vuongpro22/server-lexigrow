@@ -17,6 +17,7 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = { _id: '507f1f77bcf86cd799439011', role: 'student', name: 'Mock Student' }
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => {
     next()
   },
@@ -146,6 +147,13 @@ describe('Goals validation', () => {
         icon: 'flag',
         color: 'primary',
       })
+    })
+
+    it('maps concurrent E11000 duplicate key errors to the standard 400 business message', async () => {
+      WeeklyGoal.create.mockRejectedValueOnce(Object.assign(new Error('E11000 duplicate key'), { code: 11000 }))
+      const res = await request(app).post('/api/goals').send({ goals: validGoals() })
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/Goals already exist for this week/i)
     })
   })
 

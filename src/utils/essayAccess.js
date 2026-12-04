@@ -1,4 +1,6 @@
 import Class from '../models/Class.js'
+import { isEnrolled, isEnrolledInAny, studentClassFilter } from '../services/enrollment.service.js'
+import { getUserRoleCodes } from '../services/rbac.service.js'
 import Essay from '../models/Essay.js'
 import Assignment from '../models/Assignment.js'
 import ParentStudentLink from '../models/ParentStudentLink.js'
@@ -26,11 +28,10 @@ export const resolveEssayClassId = async (essay) => {
 }
 
 export const getTeacherClassIdsForStudent = async (teacherId, studentId) => {
-  const classes = await Class.find({
+  const classes = await Class.find(await studentClassFilter(studentId, {
     teacher: teacherId,
-    students: studentId,
     status: { $in: TEACHER_VISIBLE_CLASS_STATUSES },
-  })
+  }))
     .select('_id')
     .lean()
   return classes.map((cls) => cls._id)
@@ -83,20 +84,15 @@ const activeLinkedStudentIds = async (parentId) => {
  *  - parent  : only if an active ParentStudentLink exists for the essay's student
  *  - others  : false
  *
- * Parent access intentionally reads ParentStudentLink instead of the
- * denormalised User.children array: the link row is the source of truth and
- * cannot keep granting access if a previous unlink only partially succeeded.
+ * Parent access reads the ParentStudentLink row on every call: it is the only
+ * parent-student relation, so a revoked link stops granting access at once.
  *
- * @param {{_id: any, role: string, children?: any[]}} user
+ * @param {{_id: any, role: string}} user
  * @param {{student: any}} essay
  * @returns {Promise<boolean>}
  */
-export const canAccessEssay = async (user, essay) => {
-  if (!user || !essay || essay.deletedAt) return false
-  const studentId = idOf(essay.student)
-  if (!studentId) return false
-
-  switch (user.role) {
+const canAccessEssayAsRole = async (user, roleCode, essay, studentId) => {
+  switch (roleCode) {
     case 'admin':
       return true
     case 'student':
@@ -106,14 +102,12 @@ export const canAccessEssay = async (user, essay) => {
       // archived class with the same student is not enough.
       const essayClassId = await resolveEssayClassId(essay)
       if (!essayClassId) return false
-      return Boolean(
-        await Class.exists({
-          _id: essayClassId,
-          teacher: user._id,
-          students: studentId,
-          status: { $in: TEACHER_VISIBLE_CLASS_STATUSES },
-        })
-      )
+      const ownsClass = await Class.exists({
+        _id: essayClassId,
+        teacher: user._id,
+        status: { $in: TEACHER_VISIBLE_CLASS_STATUSES },
+      })
+      return Boolean(ownsClass) && await isEnrolled(essayClassId, studentId)
     }
     case 'parent':
       if (!user._id) return false
@@ -131,6 +125,19 @@ export const canAccessEssay = async (user, essay) => {
   }
 }
 
+export const canAccessEssay = async (user, essay) => {
+  if (!user || !essay || essay.deletedAt) return false
+  const studentId = idOf(essay.student)
+  if (!studentId) return false
+
+  if (await canAccessEssayAsRole(user, user.role, essay, studentId)) return true
+  const extraRoles = (await getUserRoleCodes(user)).filter(code => code !== user.role)
+  for (const roleCode of extraRoles) {
+    if (await canAccessEssayAsRole(user, roleCode, essay, studentId)) return true
+  }
+  return false
+}
+
 /**
  * LG-15: build a Mongo filter that limits an essay *list* query to what `user`
  * is allowed to read. Returns null when the user has no essay visibility at all.
@@ -138,12 +145,8 @@ export const canAccessEssay = async (user, essay) => {
  * @param {{_id: any, role: string, children?: any[]}} user
  * @returns {Promise<object|null>}
  */
-export const essayVisibilityFilter = async (user) => {
-  if (!user) return null
-
-  switch (user.role) {
-    case 'admin':
-      return {}
+const visibilityFilterForRole = async (user, roleCode) => {
+  switch (roleCode) {
     case 'student':
       return { student: user._id }
     case 'teacher': {
@@ -175,6 +178,20 @@ export const essayVisibilityFilter = async (user) => {
   }
 }
 
+export const essayVisibilityFilter = async (user) => {
+  if (!user) return null
+  const roles = await getUserRoleCodes(user)
+  if (roles.includes('admin')) return {}
+
+  const filters = []
+  for (const roleCode of roles) {
+    const filter = await visibilityFilterForRole(user, roleCode)
+    if (filter) filters.push(filter)
+  }
+  if (filters.length === 0) return null
+  return filters.length === 1 ? filters[0] : { $or: filters }
+}
+
 /**
  * LG-10 / LG-11: decide whether a user may join / read a chat room.
  * Supported room shapes:
@@ -188,9 +205,26 @@ export const essayVisibilityFilter = async (user) => {
  * @param {string} room
  * @returns {Promise<boolean>}
  */
+const canAccessClassChatAsRole = async (user, roleCode, rawId) => {
+  if (roleCode === 'teacher') {
+    return Boolean(await Class.exists({ _id: rawId, teacher: user._id }))
+  }
+  if (roleCode === 'student') {
+    return isEnrolled(rawId, user._id)
+  }
+  if (roleCode === 'parent') {
+    const children = await activeLinkedStudentIds(user._id)
+    if (children.length === 0) return false
+    return isEnrolledInAny(rawId, children)
+  }
+  return false
+}
+
 export const canAccessChatRoom = async (user, room) => {
   if (!user || typeof room !== 'string' || !room) return false
   if (user.role === 'admin') return true
+  const extraRoles = (await getUserRoleCodes(user)).filter(code => code !== user.role)
+  if (extraRoles.includes('admin')) return true
   if (room === 'support') return false
 
   const separatorIndex = room.indexOf(':')
@@ -204,16 +238,9 @@ export const canAccessChatRoom = async (user, room) => {
   }
 
   if (prefix === 'class') {
-    if (user.role === 'teacher') {
-      return Boolean(await Class.exists({ _id: rawId, teacher: user._id }))
-    }
-    if (user.role === 'student') {
-      return Boolean(await Class.exists({ _id: rawId, students: user._id }))
-    }
-    if (user.role === 'parent') {
-      const children = await activeLinkedStudentIds(user._id)
-      if (children.length === 0) return false
-      return Boolean(await Class.exists({ _id: rawId, students: { $in: children } }))
+    if (await canAccessClassChatAsRole(user, user.role, rawId)) return true
+    for (const roleCode of extraRoles) {
+      if (await canAccessClassChatAsRole(user, roleCode, rawId)) return true
     }
     return false
   }
@@ -228,5 +255,5 @@ export const canAccessChatRoom = async (user, room) => {
 
 // Older clients still request "support". Resolve it before authorization,
 // querying, writing, or joining a socket room; never expose legacy shared data.
-export const resolveChatRoom = (user, room = 'support') =>
-  user?._id && user.role !== 'admin' && room === 'support' ? `user:${user._id}` : room
+export const resolveChatRoom = (user, room = 'support', isAdmin = user?.role === 'admin') =>
+  user?._id && !isAdmin && room === 'support' ? `user:${user._id}` : room

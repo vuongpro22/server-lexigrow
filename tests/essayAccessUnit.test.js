@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/models/Class.js', () => ({
   default: { exists: vi.fn(), find: vi.fn() },
 }))
@@ -14,6 +15,7 @@ vi.mock('../src/models/ParentStudentLink.js', () => ({
 }))
 
 import Class from '../src/models/Class.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 import Assignment from '../src/models/Assignment.js'
 import ParentStudentLink from '../src/models/ParentStudentLink.js'
 import {
@@ -42,6 +44,8 @@ describe('canAccessEssay', () => {
   })
 
   it('grants teachers only for the essay own active or archived class', async () => {
+    resetEnrollments()
+    seedEnrollments('classA', ['s1'])
     Class.exists.mockResolvedValueOnce(true)
     expect(await canAccessEssay(
       { _id: 't1', role: 'teacher' },
@@ -50,7 +54,6 @@ describe('canAccessEssay', () => {
     expect(Class.exists).toHaveBeenLastCalledWith({
       _id: 'classA',
       teacher: 't1',
-      students: 's1',
       status: { $in: ['active', 'archived'] },
     })
 
@@ -145,8 +148,9 @@ describe('canAccessChatRoom', () => {
   })
 
   it('lets a parent into a class room only while an active link belongs to it', async () => {
+    resetEnrollments()
+    seedEnrollments('c1', ['s1'])
     ParentStudentLink.find.mockReturnValueOnce(linkQuery([{ student: 's1' }]))
-    Class.exists.mockResolvedValueOnce(true)
     expect(
       await canAccessChatRoom({ _id: 'p1', role: 'parent', children: ['s1'] }, 'class:c1')
     ).toBe(true)

@@ -6,6 +6,7 @@ import jwt from 'jsonwebtoken'
 import app from '../src/app.js'
 import User from '../src/models/User.js'
 import Class from '../src/models/Class.js'
+import Enrollment from '../src/models/Enrollment.js'
 import Vocabulary from '../src/models/Vocabulary.js'
 import WordUsageEvidence from '../src/models/WordUsageEvidence.js'
 
@@ -47,7 +48,8 @@ beforeEach(async () => {
     },
   ])
   teacherToken = jwt.sign({ id: teacher.id }, process.env.JWT_SECRET)
-  await Class.create({ name: 'Class 10A', teacher: teacher._id, students: [student._id] })
+  const cls = await Class.create({ name: 'Class 10A', teacher: teacher._id })
+  await Enrollment.create({ class: cls._id, student: student._id, status: 'active', joinedAt: new Date() })
 
   await Vocabulary.create([
     { student: student._id, word: 'vivid', category: 'academic', masteryLevel: 'learning' },

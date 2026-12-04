@@ -8,6 +8,7 @@ const state = vi.hoisted(() => ({
   linkExists: false,
 }))
 
+vi.mock('../src/models/Enrollment.js', async () => (await import('./helpers/fakeEnrollment.js')).enrollmentModule())
 vi.mock('../src/config/db.js', () => ({
   default: vi.fn().mockResolvedValue(),
 }))
@@ -62,13 +63,17 @@ vi.mock('../src/middleware/auth.middleware.js', () => ({
     req.user = state.user
     next()
   },
+  requirePermission: () => (req, res, next) => next(),
   authorize: () => (req, res, next) => next(),
 }))
 
 import app from '../src/index.js'
+import { resetEnrollments, seedEnrollments } from './helpers/fakeEnrollment.js'
 
 describe('Essay object-level authorization (BOLA/IDOR)', () => {
   beforeEach(() => {
+    resetEnrollments()
+    seedEnrollments('class1', ['student1'])
     state.classExists = false
     state.linkExists = false
     state.user = { _id: 'user1', role: 'student' }
