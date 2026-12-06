@@ -25,6 +25,11 @@ const systemPromptSchema = new mongoose.Schema({
     ref: 'User',
     required: true,
   },
+  class: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Class',
+    default: null,
+  },
   lastUsed: {
     type: Date,
   },
@@ -33,6 +38,7 @@ const systemPromptSchema = new mongoose.Schema({
 })
 
 systemPromptSchema.index({ teacher: 1, status: 1 })
+systemPromptSchema.index({ teacher: 1, class: 1, status: 1 })
 
 const SystemPrompt = mongoose.model('SystemPrompt', systemPromptSchema)
 export default SystemPrompt

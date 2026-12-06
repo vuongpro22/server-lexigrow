@@ -414,7 +414,7 @@ export async function createAndNotifyAlert(student, type, metric, detail, { sour
       title: `Learning alert for ${student.name}`,
       message: detail,
       type: 'academic_alert',
-      link: `/parent/children/${student._id}`,
+      link: `/parent/children/${student._id}/alerts`,
     })
   }
 

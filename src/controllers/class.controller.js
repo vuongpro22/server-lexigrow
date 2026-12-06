@@ -9,6 +9,7 @@ import { createNotification } from '../services/notification.service.js'
 import { logAction } from '../utils/auditLogger.js'
 import Assignment from '../models/Assignment.js'
 import Alert from '../models/Alert.js'
+import SystemPrompt from '../models/SystemPrompt.js'
 import { escapeRegex } from '../utils/escapeRegex.js'
 import { foldedSearchRegex } from '../utils/foldDiacritics.js'
 import mongoose from 'mongoose'
@@ -52,6 +53,7 @@ const detachClassReferences = async (classId) => {
     Essay.updateMany({ class: classId }, { $set: { class: null } }),
     Assignment.updateMany({ classId }, { $set: { classId: null } }),
     Alert.updateMany({ class: classId }, { $set: { class: null } }),
+    SystemPrompt.updateMany({ class: classId }, { $set: { class: null, status: 'draft' } }),
     deleteClassEnrollments(classId),
   ])
 }
@@ -336,7 +338,7 @@ export const addStudent = asyncHandler(async (req, res) => {
       title: 'Bạn đã được thêm vào lớp học mới',
       message: `Giáo viên ${req.user.name} đã thêm bạn vào lớp học "${cls.name}".`,
       type: 'system',
-      link: '/',
+      link: `/student/class/${cls._id}`,
     })
   } catch (err) {
     console.error('Failed to send class join notification:', err)

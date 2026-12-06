@@ -2,6 +2,7 @@ import Notification from '../models/Notification.js'
 import ParentStudentLink from '../models/ParentStudentLink.js'
 import { activateParentStudentLink } from '../services/parentLink.service.js'
 import { syncParentLinkedRooms } from '../services/socket.service.js'
+import { createNotification } from '../services/notification.service.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import User from '../models/User.js'
@@ -224,6 +225,19 @@ export const respondParentRequest = asyncHandler(async (req, res) => {
     }
 
     notification.message = `You approved the linking request from parent ${parent.name} (${parent.email}).`
+
+    try {
+      await createNotification({
+        recipient: parent._id,
+        sender: req.user._id,
+        title: 'Yêu cầu liên kết được chấp nhận',
+        message: `Học sinh ${req.user.name} đã xác nhận liên kết với tài khoản phụ huynh của bạn.`,
+        type: 'parent_notice',
+        link: '/parent/dashboard',
+      })
+    } catch (notifErr) {
+      console.error('[Notification] Failed to notify parent on approval:', notifErr.message)
+    }
   } else {
     // action === 'reject'
     parent.accountStatus = 'rejected'
@@ -237,6 +251,19 @@ export const respondParentRequest = asyncHandler(async (req, res) => {
     await syncParentLinkedRooms(parent._id, { revokedStudentId: req.user._id })
 
     notification.message = `You declined the linking request from parent ${parent.name} (${parent.email}).`
+
+    try {
+      await createNotification({
+        recipient: parent._id,
+        sender: req.user._id,
+        title: 'Yêu cầu liên kết bị từ chối',
+        message: `Học sinh ${req.user.name} đã từ chối yêu cầu liên kết phụ huynh.`,
+        type: 'parent_notice',
+        link: '',
+      })
+    } catch (notifErr) {
+      console.error('[Notification] Failed to notify parent on rejection:', notifErr.message)
+    }
   }
 
   // Mark notification as read and save updated message

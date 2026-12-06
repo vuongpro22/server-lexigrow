@@ -24,7 +24,7 @@ export const getLearningHistory = asyncHandler(async (req, res) => {
 
   // Get vocabulary stats (mastery comes from verified essay evidence)
   const [vocabWords, masteredWords] = await Promise.all([
-    Vocabulary.find({ student: studentId }).select('word masteryLevel').lean(),
+    Vocabulary.find({ student: studentId }).select('word masteryLevel manualMastered').lean(),
     getMasteredWords(studentId),
   ])
 

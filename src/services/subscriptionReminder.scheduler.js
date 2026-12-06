@@ -82,7 +82,7 @@ export const checkExpiringSubscriptions = async () => {
       title,
       message,
       type: 'system',
-      link: '/pricing',
+      link: user.role === 'parent' ? '/parent/plans' : '/pricing',
     })
 
     // Send email reminder

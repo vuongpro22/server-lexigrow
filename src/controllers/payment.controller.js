@@ -403,7 +403,11 @@ async function notifySubscriptionActivated(claimed, subscription) {
             title: 'Gói cước đã được kích hoạt',
             message: `Gói ${claimed.planName} đã được kích hoạt${subscription.endDate ? ` đến ngày ${new Date(subscription.endDate).toLocaleDateString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })}` : ''}.`,
             type: 'system',
-            link: claimed.targetRole === 'teacher' ? '/teacher/dashboard' : '/student/dashboard',
+            link: claimed.targetRole === 'teacher'
+              ? '/teacher/dashboard'
+              : claimed.targetRole === 'parent'
+                ? '/parent/plans'
+                : '/student/dashboard',
           },
         ]
 

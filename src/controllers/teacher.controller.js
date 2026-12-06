@@ -250,13 +250,15 @@ export const getStudentVocabulary = asyncHandler(async (req, res) => {
   const mastered = await getMasteredWords(studentId)
   if (category && category !== 'all') query.category = category
   if (mastery && mastery !== 'all') {
-    if (mastery === 'mastered') query.word = { $in: [...mastered] }
+    if (mastery === 'mastered') query.$or = [{ word: { $in: [...mastered] } }, { manualMastered: true }]
     else if (mastery === 'learning') {
       query.masteryLevel = { $in: ['learning', 'mastered'] }
       query.word = { $nin: [...mastered] }
+      query.manualMastered = { $ne: true }
     } else {
       query.masteryLevel = mastery
       query.word = { $nin: [...mastered] }
+      query.manualMastered = { $ne: true }
     }
   }
 

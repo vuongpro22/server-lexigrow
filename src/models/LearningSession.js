@@ -23,6 +23,11 @@ const schema = new mongoose.Schema(
       default: null,
     },
     theme: String,
+    promptTopic: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     level: String,
     setVersion: Date,
     assignment: {

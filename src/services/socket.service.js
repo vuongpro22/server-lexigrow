@@ -377,6 +377,15 @@ export const syncParentLinkedRooms = async (parentId, options = {}) => {
 }
 
 /**
+ * Emit a `parent_links_updated` event to a specific user's personal room
+ * (e.g. to notify a student's open Settings page when a parent links/unlinks).
+ */
+export const notifyUserLinksUpdated = (userId, payload = {}) => {
+  if (!io || !userId) return
+  io.to(`user:${String(userId)}`).emit('parent_links_updated', payload)
+}
+
+/**
  * Emit event to a specific class room
  * @param {string} classId
  * @param {Object} notification

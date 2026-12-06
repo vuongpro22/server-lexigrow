@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import Essay from '../models/Essay.js'
 import Class from '../models/Class.js'
 import { findActiveClassForStudent, isEnrolled } from '../services/enrollment.service.js'
-import SystemPrompt from '../models/SystemPrompt.js'
+import { resolveActiveSystemPrompt } from '../services/systemPrompt.service.js'
 import {
   getEssayContentHash,
   processEssayAnalysis,
@@ -149,16 +149,20 @@ export const reanalyze = asyncHandler(async (req, res) => {
   let promptMeta = null
   try {
     let teacherId = null
+    let resolvedClassId = essay.class || null
     if (essay.class) {
       const cls = await Class.findById(essay.class).select('teacher')
       if (cls) teacherId = cls.teacher
     }
     if (!teacherId) {
       const cls = await findActiveClassForStudent(essay.student)
-      if (cls) teacherId = cls.teacher
+      if (cls) {
+        teacherId = cls.teacher
+        if (!resolvedClassId && cls._id) resolvedClassId = cls._id
+      }
     }
     if (teacherId) {
-      const activePrompt = await SystemPrompt.findOne({ teacher: teacherId, status: 'active' }).sort({ updatedAt: -1 })
+      const activePrompt = await resolveActiveSystemPrompt({ teacherId, classId: resolvedClassId })
       if (activePrompt) {
         customPrompt = activePrompt.template
         promptMeta = { name: activePrompt.name, promptId: activePrompt._id }

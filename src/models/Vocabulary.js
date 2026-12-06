@@ -83,6 +83,10 @@ const vocabularySchema = new mongoose.Schema({
     type: Number,
     default: 0,
   },
+  manualMastered: {
+    type: Boolean,
+    default: false,
+  },
   pendingXpReview: { type: mongoose.Schema.Types.Mixed, default: null },
 }, {
   timestamps: true,

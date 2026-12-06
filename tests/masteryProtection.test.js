@@ -6,6 +6,12 @@ vi.mock('../src/models/Vocabulary.js', () => ({
   default: { findOne: vi.fn() },
 }))
 
+const masteredWords = vi.hoisted(() => ({ value: new Set() }))
+vi.mock('../src/services/masteryView.service.js', async (importOriginal) => ({
+  ...(await importOriginal()),
+  getMasteredWords: vi.fn(async () => masteredWords.value),
+}))
+
 vi.mock('../src/middleware/auth.middleware.js', () => ({
   protect: (req, res, next) => {
     req.user = { _id: 'student-1', role: 'student' }
@@ -46,21 +52,40 @@ describe('PATCH /api/vocabulary/:id protects evidence-based mastery', () => {
     ['learning', 'mastered'],
     ['mastered', 'learning'],
     ['mastered', 'new'],
-  ])('rejects a client changing %s to %s without a review', async (initial, requested) => {
+  ])('allows a client toggling %s to %s with manualMastered tracking', async (initial, requested) => {
     const word = makeWord(initial)
+    word.manualMastered = initial === 'mastered'
     Vocabulary.findOne.mockResolvedValue(word)
 
     const response = await request(app)
       .patch('/api/vocabulary/word-1')
       .send({ masteryLevel: requested })
 
-    expect(response.status).toBe(403)
-    expect(response.body.success).toBe(false)
-    expect(word.masteryLevel).toBe(initial)
+    expect(response.status).toBe(200)
+    expect(response.body.success).toBe(true)
+    expect(word.masteryLevel).toBe(requested)
+    expect(word.manualMastered).toBe(requested === 'mastered')
     expect(word.reviewCount).toBe(4)
     expect(word.reviewInterval).toBe(12)
     expect(word.easeFactor).toBe(2.5)
-    expect(word.save).not.toHaveBeenCalled()
+    expect(word.save).toHaveBeenCalled()
+  })
+
+  it('keeps an evidence-backed word mastered in the response when the manual flag is switched off', async () => {
+    masteredWords.value = new Set(['explore'])
+    const word = makeWord('mastered')
+    word.manualMastered = true
+    Vocabulary.findOne.mockResolvedValue(word)
+
+    const response = await request(app)
+      .patch('/api/vocabulary/word-1')
+      .send({ masteryLevel: 'learning' })
+
+    masteredWords.value = new Set()
+    expect(response.status).toBe(200)
+    expect(word.manualMastered).toBe(false)
+    expect(response.body.data.masteryLevel).toBe('mastered')
+    expect(response.body.data.isMastered).toBe(true)
   })
 
   it.each([

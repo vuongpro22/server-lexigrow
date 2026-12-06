@@ -1,6 +1,8 @@
 import Comment from '../models/Comment.js'
 import Essay from '../models/Essay.js'
+import Class from '../models/Class.js'
 import { getIO } from '../services/socket.service.js'
+import { createNotification } from '../services/notification.service.js'
 import { canAccessEssay } from '../utils/essayAccess.js'
 
 // @desc    Get comments for an essay
@@ -69,6 +71,39 @@ export const createComment = async (req, res, next) => {
     const io = getIO()
     if (io) {
       io.to(`essay:${essayId}`).emit('new_comment', comment)
+    }
+
+    // Dispatch in-app notification so the other party receives a clickable alert outside the essay page
+    try {
+      const actorId = String(req.user._id)
+      const studentId = String(essay.student)
+      const actorName = req.user.name || 'Người dùng'
+      const essayTitle = essay.title || 'bài viết'
+
+      if (actorId !== studentId) {
+        await createNotification({
+          recipient: essay.student,
+          sender: req.user._id,
+          type: 'feedback',
+          title: 'Bình luận mới trên bài viết',
+          message: `${actorName} đã bình luận trong bài "${essayTitle}".`,
+          link: `/student/feedback?id=${essayId}`,
+        })
+      } else if (essay.class) {
+        const cls = await Class.findById(essay.class).select('teacher')
+        if (cls?.teacher && String(cls.teacher) !== actorId) {
+          await createNotification({
+            recipient: cls.teacher,
+            sender: req.user._id,
+            type: 'feedback',
+            title: 'Học sinh bình luận về bài viết',
+            message: `${actorName} đã bình luận trong bài "${essayTitle}".`,
+            link: `/teacher/feedback/${essayId}`,
+          })
+        }
+      }
+    } catch (notifErr) {
+      console.error('Failed to send comment notification:', notifErr.message)
     }
 
     res.status(201).json({ success: true, data: comment })

@@ -87,7 +87,7 @@ export const createAssignment = asyncHandler(async (req, res) => {
       title: 'Bài tập mới',
       message: `Giáo viên ${req.user.name} vừa giao bài "${title}" trong lớp "${cls.name}".`,
       type: 'assignment',
-      link: `/student/class/${classId}`,
+      link: `/student/class/${classId}?tab=assignments`,
     }))
 
     createManyNotifications(notifications).catch(err => {
@@ -286,7 +286,7 @@ export const updateAssignment = asyncHandler(async (req, res) => {
       title: 'Bài tập đã được cập nhật',
       message: `Giáo viên ${req.user.name} đã cập nhật bài "${assignment.title}" trong lớp "${cls.name}".`,
       type: 'assignment',
-      link: `/student/class/${assignment.classId}`,
+      link: `/student/class/${assignment.classId}?tab=assignments`,
     }))
 
     createManyNotifications(notifications).catch(err => {

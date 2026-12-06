@@ -11,7 +11,8 @@ import ParentStudentLink from '../models/ParentStudentLink.js'
 import { studentClassFilter } from '../services/enrollment.service.js'
 import { activateParentStudentLink } from '../services/parentLink.service.js'
 import { userHasRole } from '../services/rbac.service.js'
-import { syncParentLinkedRooms } from '../services/socket.service.js'
+import { syncParentLinkedRooms, notifyUserLinksUpdated } from '../services/socket.service.js'
+import { createNotification } from '../services/notification.service.js'
 import asyncHandler from '../utils/asyncHandler.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import { effectiveMastery, getMasteredWords, withEffectiveMastery } from '../services/masteryView.service.js'
@@ -248,6 +249,19 @@ export const unlinkGuardian = asyncHandler(async (req, res) => {
   // notification, class, chat and essay-comment rooms immediately.
   await syncParentLinkedRooms(link.parent, { revokedStudentId: req.user._id })
 
+  try {
+    await createNotification({
+      recipient: link.parent,
+      sender: req.user._id,
+      title: 'Liên kết phụ huynh đã bị gỡ',
+      message: `Học sinh ${req.user.name} đã gỡ quyền theo dõi của bạn.`,
+      type: 'parent_notice',
+      link: '/parent/linked-students',
+    })
+  } catch (notifErr) {
+    console.error('Failed to send unlink guardian notification:', notifErr.message)
+  }
+
   res.status(200).json({
     success: true,
     message: 'Guardian access removed successfully',
@@ -343,6 +357,20 @@ export const linkChild = asyncHandler(async (req, res) => {
 
     // Let an already-open parent socket join the new child's rooms.
     await syncParentLinkedRooms(req.user._id)
+    notifyUserLinksUpdated(child._id, { linkedParentId: String(req.user._id) })
+
+    try {
+      await createNotification({
+        recipient: child._id,
+        sender: req.user._id,
+        title: 'Phụ huynh mới đã liên kết',
+        message: `Phụ huynh ${req.user.name} đã liên kết với tài khoản của bạn.`,
+        type: 'parent_notice',
+        link: '/student/settings',
+      })
+    } catch (notifErr) {
+      console.error('Failed to send parent link notification:', notifErr.message)
+    }
 
     res.status(200).json(buildLinkSuccess(link, child))
   } catch (error) {
@@ -393,6 +421,20 @@ export const unlinkChild = asyncHandler(async (req, res) => {
   // Remove every connected session of this parent from the child's rooms
   // before returning, so notifications/chat/comments stop immediately.
   await syncParentLinkedRooms(req.user._id, { revokedStudentId: req.params.id })
+  notifyUserLinksUpdated(req.params.id, { revokedParentId: String(req.user._id) })
+
+  try {
+    await createNotification({
+      recipient: req.params.id,
+      sender: req.user._id,
+      title: 'Phụ huynh đã hủy liên kết',
+      message: `Phụ huynh ${req.user.name} đã hủy liên kết với tài khoản của bạn.`,
+      type: 'parent_notice',
+      link: '/student/settings',
+    })
+  } catch (notifErr) {
+    console.error('Failed to send unlink child notification:', notifErr.message)
+  }
 
   res.status(200).json({
     success: true,
@@ -674,13 +716,15 @@ export const getChildVocabulary = asyncHandler(async (req, res) => {
   const mastered = await getMasteredWords(childId)
   if (category && category !== 'all') query.category = category
   if (mastery && mastery !== 'all') {
-    if (mastery === 'mastered') query.word = { $in: [...mastered] }
+    if (mastery === 'mastered') query.$or = [{ word: { $in: [...mastered] } }, { manualMastered: true }]
     else if (mastery === 'learning') {
       query.masteryLevel = { $in: ['learning', 'mastered'] }
       query.word = { $nin: [...mastered] }
+      query.manualMastered = { $ne: true }
     } else {
       query.masteryLevel = mastery
       query.word = { $nin: [...mastered] }
+      query.manualMastered = { $ne: true }
     }
   }
 
@@ -720,9 +764,11 @@ export const getChildVocabulary = asyncHandler(async (req, res) => {
     progress: stats.total > 0 ? Math.round((stats.mastered / stats.total) * 100) : 0,
   }))
 
+      query.manualMastered = { $ne: true }
   const totalVocabulary = allWords.length
   const masteredCount = masteryDistribution.mastered
   const masteryRate = totalVocabulary > 0 ? Math.round((masteredCount / totalVocabulary) * 100) : 0
+      query.manualMastered = { $ne: true }
 
   res.status(200).json({
     success: true,

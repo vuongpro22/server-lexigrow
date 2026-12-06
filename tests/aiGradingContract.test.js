@@ -16,6 +16,9 @@ import {
   revisionOverlap,
   negationCount,
   aggregateOverallScore,
+  applyGradingGuardrails,
+  stabilizeRegradeScores,
+  MAX_REGRADE_SCORE_DELTA,
   scoreToCefr,
   scoreToIeltsBand,
   calculateCefrDistribution,
@@ -316,5 +319,99 @@ describe('aggregateOverallScore and standard mappings', () => {
 
   it('verifies rubric version constant', () => {
     expect(RUBRIC_VERSION).toBe('rubric-v2-fixed-criteria')
+  })
+})
+
+describe('applyGradingGuardrails', () => {
+  it('leaves compliant on-topic essays with full target words at their arithmetic mean', () => {
+    const raw = { grammarAccuracy: 8.0, coherence: 8.0, complexityIndex: 7.5, lexicalResource: 8.0, promptAdherence: 8.5 }
+    const verified = [
+      { word: 'sustainable', found: true, status: 'correct' },
+      { word: 'commute', found: true, status: 'correct' },
+    ]
+    const result = applyGradingGuardrails(raw, {
+      verifiedTargetWords: verified,
+      expectedTargetWords: ['sustainable', 'commute'],
+      hasPromptContext: true,
+    })
+    expect(result.scores).toEqual(raw)
+    expect(result.overallScore).toBe(8.0)
+    expect(result.capsApplied).toEqual([])
+  })
+
+  it('caps promptAdherence and overallScore when zero required target words are used on an off-topic essay', () => {
+    const raw = { grammarAccuracy: 6.5, coherence: 7.5, complexityIndex: 7.0, lexicalResource: 6.5, promptAdherence: 2.0 }
+    const verified = [
+      { word: 'sustainable', found: false, status: 'not_used' },
+      { word: 'commute', found: false, status: 'not_used' },
+    ]
+    const result = applyGradingGuardrails(raw, {
+      verifiedTargetWords: verified,
+      expectedTargetWords: ['sustainable', 'commute'],
+      hasPromptContext: true,
+    })
+    expect(result.scores.promptAdherence).toBe(2.0)
+    expect(result.overallScore).toBe(3.5)
+    expect(result.capsApplied).toContain('off_topic_overall_cap')
+  })
+
+  it('caps inflated promptAdherence when zero required target words appear', () => {
+    const raw = { grammarAccuracy: 7.0, coherence: 7.0, complexityIndex: 6.5, lexicalResource: 6.5, promptAdherence: 7.5 }
+    const result = applyGradingGuardrails(raw, {
+      verifiedTargetWords: [
+        { word: 'sustainable', found: false, status: 'not_used' },
+        { word: 'commute', found: false, status: 'not_used' },
+      ],
+      expectedTargetWords: ['sustainable', 'commute'],
+      hasPromptContext: true,
+    })
+    expect(result.scores.promptAdherence).toBe(4.0)
+    expect(result.overallScore).toBe(4.5)
+    expect(result.capsApplied).toEqual(['no_target_words_used', 'low_adherence_no_targets_cap'])
+  })
+})
+
+describe('stabilizeRegradeScores', () => {
+  it('clamps each criterion and overallScore within maxDelta of the previous valid grading for the same content', () => {
+    const prev = { grammarAccuracy: 6.0, coherence: 6.5, complexityIndex: 6.0, lexicalResource: 6.0, promptAdherence: 5.0 }
+    const next = { grammarAccuracy: 3.0, coherence: 4.0, complexityIndex: 3.5, lexicalResource: 3.5, promptAdherence: 1.5 }
+    const result = stabilizeRegradeScores(next, prev, {
+      newOverallScore: 3.0,
+      previousOverallScore: 5.9,
+      maxDelta: MAX_REGRADE_SCORE_DELTA,
+    })
+    expect(result.stabilized).toBe(true)
+    expect(result.scores).toEqual({
+      grammarAccuracy: 5.5,
+      coherence: 6.0,
+      complexityIndex: 5.5,
+      lexicalResource: 5.5,
+      promptAdherence: 4.5,
+    })
+    expect(result.overallScore).toBe(5.4)
+  })
+
+  it('does not alter scores when there is no valid previous grading (fresh submission or rewrite)', () => {
+    const next = { grammarAccuracy: 3.0, coherence: 4.0, complexityIndex: 3.5, lexicalResource: 3.5, promptAdherence: 1.5 }
+    const result = stabilizeRegradeScores(next, null, { newOverallScore: 3.0, previousOverallScore: null })
+    expect(result.stabilized).toBe(false)
+    expect(result.scores).toEqual(next)
+    expect(result.overallScore).toBe(3.0)
+  })
+})
+
+describe('verifyTargetWordEvidence with irregular and consonant-doubled word forms', () => {
+  it('recognizes irregular verb and noun inflections instead of marking them not_used', () => {
+    const sample = 'Many residents chose public buses after the city grew rapidly and children benefited from cleaner air.'
+    const evaluated = verifyTargetWordEvidence([
+      { word: 'choose', found: true, status: 'correct', contextQuote: 'Many residents chose public buses' },
+      { word: 'grow', found: true, status: 'correct', contextQuote: 'the city grew rapidly' },
+      { word: 'child', found: true, status: 'correct', contextQuote: 'children benefited from cleaner air.' },
+    ], sample)
+    expect(evaluated.map((e) => ({ word: e.word, found: e.found, status: e.status }))).toEqual([
+      { word: 'choose', found: true, status: 'correct' },
+      { word: 'grow', found: true, status: 'correct' },
+      { word: 'child', found: true, status: 'correct' },
+    ])
   })
 })

@@ -33,6 +33,12 @@ const essaySchema = new mongoose.Schema({
     default: 'General',
     trim: true,
   },
+  promptText: {
+    type: String,
+    default: '',
+    trim: true,
+    maxlength: [2000, 'Prompt text cannot be more than 2000 characters'],
+  },
   student: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',

@@ -15,7 +15,7 @@ import {
 } from '../services/vocabularyAnalysis.service.js'
 import { recordEvidence } from '../services/wordEvidence.service.js'
 import { awardEssayXp } from '../services/learningXp.service.js'
-import SystemPrompt from '../models/SystemPrompt.js'
+import { resolveActiveSystemPrompt } from '../services/systemPrompt.service.js'
 import { processEssayAnalysis } from '../services/ai.service.js'
 import { reserveDailyEssayQuota, settleDailyEssayQuota, ensureDailyEssayQuotaBucket } from '../services/aiQuota.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
@@ -85,6 +85,7 @@ async function prepareRevision(req) {
         student: req.user._id,
         title: `${session.learningSetSlug || (session.theme && session.theme !== 'Adaptive' ? session.theme : 'Adaptive')} practice`,
         theme: session.theme,
+        promptText: session.promptTopic || '',
         assignment: session.assignment,
         class: classId,
         content,
@@ -213,19 +214,24 @@ async function startRevisionEssayAnalysis(revisionId, studentId, language, quota
     let customPrompt = null
     let promptMeta = null
     let teacherId = null
+    let resolvedClassId = null
     const essay = await Essay.findById(revision.originalEssay)
     if (!essay) throw new Error('Essay for the saved revision was not found')
+    resolvedClassId = essay.class || null
     if (essay.class) {
       const cls = await Class.findById(essay.class).select('teacher')
       if (cls) teacherId = cls.teacher
     }
     if (!teacherId) {
       const cls = await findActiveClassForStudent(studentId)
-      if (cls) teacherId = cls.teacher
+      if (cls) {
+        teacherId = cls.teacher
+        if (!resolvedClassId && cls._id) resolvedClassId = cls._id
+      }
     }
     if (teacherId) {
       try {
-        const activePrompt = await SystemPrompt.findOne({ teacher: teacherId, status: 'active' }).sort({ updatedAt: -1 })
+        const activePrompt = await resolveActiveSystemPrompt({ teacherId, classId: resolvedClassId })
         if (activePrompt) {
           customPrompt = activePrompt.template
           promptMeta = { name: activePrompt.name, promptId: activePrompt._id }
@@ -296,6 +302,33 @@ export const submitRevision = asyncHandler(async (req, res) => {
 })
 export const retryRevision = asyncHandler(async (req, res) => {
   const revision = await processRevision(objectId(req.params.revisionId), req.user)
+  if (revision?.originalEssay) {
+    try {
+      const essay = await Essay.findById(revision.originalEssay).select('aiAnalysisStatus aiAnalysisRevision revisionCounter')
+      const needsEssayGrading = essay && (
+        essay.aiAnalysisStatus === 'failed'
+        || (essay.aiAnalysisStatus === 'idle' && (essay.aiAnalysisRevision ?? -1) < revision.revisionNumber)
+      )
+      if (needsEssayGrading) {
+        const quotaRequestId = `essay-revision:${essay._id}:${revision.revisionNumber}`
+        const quotaReservation = await reserveDailyEssayQuota({
+          student: req.user._id,
+          requestId: quotaRequestId,
+          kind: 'revision',
+        })
+        if (quotaReservation?.reserved) {
+          void startRevisionEssayAnalysis(revision._id, req.user._id, req.body?.language, {
+            student: req.user._id,
+            requestId: quotaRequestId,
+            day: quotaReservation.day,
+            aiRequestId: quotaRequestId,
+          })
+        }
+      }
+    } catch (retryErr) {
+      console.error('[Revision Retry] Could not re-trigger essay analysis:', retryErr.message)
+    }
+  }
   res.json({ success: true, data: revision })
 })
 export const getRevisions = asyncHandler(async (req, res) => {

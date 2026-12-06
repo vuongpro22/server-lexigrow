@@ -27,8 +27,8 @@ export async function getMasteredWords(studentId) {
 
 export function effectiveMastery(word, masteredSet) {
   const current = word?.masteryLevel || 'new'
-  if (masteredSet?.has(normalize(word?.word))) return 'mastered'
-  // A stale stored value can never keep a word mastered without evidence.
+  if (word?.manualMastered || masteredSet?.has(normalize(word?.word))) return 'mastered'
+  // A stale stored value without evidence or manual override cannot keep a word mastered.
   return current === 'mastered' ? 'learning' : current
 }
 

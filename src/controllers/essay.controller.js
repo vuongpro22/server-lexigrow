@@ -1,11 +1,10 @@
 import Essay from '../models/Essay.js'
 import Config from '../models/Config.js'
-import SystemPrompt from '../models/SystemPrompt.js'
+import { resolveActiveSystemPrompt } from '../services/systemPrompt.service.js'
 import Class from '../models/Class.js'
 import { findActiveClassForStudent, isEnrolled } from '../services/enrollment.service.js'
 import { processEssayAnalysis, generateTopicsByTheme, runAIHelperService } from '../services/ai.service.js'
 import { awardEssayXp } from '../services/learningXp.service.js'
-import { getIO } from '../services/socket.service.js'
 import ErrorResponse from '../utils/ErrorResponse.js'
 import { assertEnglishEssay } from '../utils/englishLanguageGuard.js'
 import asyncHandler from '../utils/asyncHandler.js'
@@ -320,6 +319,7 @@ export const submitEssay = asyncHandler(async (req, res) => {
   let promptMeta = null
   try {
     let teacherId = null
+    let resolvedClassId = essay.class || null
 
     // Try to get teacher from the essay's class
     if (essay.class) {
@@ -330,16 +330,18 @@ export const submitEssay = asyncHandler(async (req, res) => {
     // Fallback: find any class the student belongs to (take first active one)
     if (!teacherId) {
       const cls = await findActiveClassForStudent(req.user._id)
-      if (cls) teacherId = cls.teacher
+      if (cls) {
+        teacherId = cls.teacher
+        if (!resolvedClassId && cls._id) resolvedClassId = cls._id
+      }
     }
 
     if (teacherId) {
-      const activePrompt = await SystemPrompt.findOne({ teacher: teacherId, status: 'active' })
-        .sort({ updatedAt: -1 })
+      const activePrompt = await resolveActiveSystemPrompt({ teacherId, classId: resolvedClassId })
       if (activePrompt) {
         customPrompt = activePrompt.template
         promptMeta = { name: activePrompt.name, promptId: activePrompt._id }
-        console.log(`[Essay Submit] Using custom prompt: "${activePrompt.name}" (teacher: ${teacherId})`)
+        console.log(`[Essay Submit] Using custom prompt: "${activePrompt.name}" (teacher: ${teacherId}, class: ${resolvedClassId || 'default'})`)
       } else {
         console.log(`[Essay Submit] No active custom prompt for teacher ${teacherId}. Using default.`)
       }
@@ -484,8 +486,8 @@ export const requestRevision = asyncHandler(async (req, res) => {
   essay.status = 'needs_revision'
   await essay.save()
 
-  // Persist a notification for the student. The type must be one of the
-  // Notification enum values, otherwise the create silently fails.
+  // Persist a notification for the student and dispatch it via socket.
+  // createNotification already emits the populated notification (with _id & link).
   try {
     await createNotification({
       recipient: essay.student,
@@ -499,17 +501,6 @@ export const requestRevision = asyncHandler(async (req, res) => {
     })
   } catch (notiErr) {
     console.error('Could not create revision notification in database:', notiErr.message)
-  }
-
-  // Emit Socket event to student
-  const io = getIO()
-  if (io) {
-    io.to(`user:${essay.student}`).emit('notification', {
-      type: 'revision_requested',
-      essayId: essay._id,
-      title: essay.title,
-      message: 'Your teacher has requested a revision on your essay.'
-    })
   }
 
   res.status(200).json({ success: true, data: essay, message: 'Revision requested successfully' })

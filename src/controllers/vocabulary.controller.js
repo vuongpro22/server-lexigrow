@@ -32,8 +32,8 @@ export const getVocabulary = asyncHandler(async (req, res) => { // lấy ds từ
   const mastered = await getMasteredWords(req.user._id)
   const conditions = []
   if (search) conditions.push({ word: { $regex: escapeRegex(search), $options: 'i' } })
-  if (mastery === 'mastered') conditions.push({ word: { $in: [...mastered] } })
-  else if (mastery) conditions.push({ word: { $nin: [...mastered] } })
+  if (mastery === 'mastered') conditions.push({ $or: [{ word: { $in: [...mastered] } }, { manualMastered: true }] })
+  else if (mastery) conditions.push({ word: { $nin: [...mastered] }, manualMastered: { $ne: true } })
   if (conditions.length) query.$and = conditions
 
   const now = new Date()
@@ -144,7 +144,7 @@ export const createVocabulary = asyncHandler(async (req, res) => { // hàm xử 
  */
 export const getVocabStats = asyncHandler(async (req, res) => {
   const [words, mastered] = await Promise.all([
-    Vocabulary.find({ student: req.user._id }).select('word category masteryLevel').lean(),
+    Vocabulary.find({ student: req.user._id }).select('word category masteryLevel manualMastered').lean(),
     getMasteredWords(req.user._id),
   ])
 
@@ -272,25 +272,19 @@ export const updateMastery = asyncHandler(async (req, res) => {
     )
   }
 
-  // Evidence-based protection: any manual transition that involves 'mastered'
-  // (either entering or leaving it) is forbidden via this endpoint.
-  // Mastery must be earned / lost exclusively through the SRS review system.
-  if (requested === 'mastered' || word.masteryLevel === 'mastered') {
-    throw new ErrorResponse(
-      'Mastery level cannot be changed manually. It is managed exclusively by the SRS review system.',
-      403,
-    )
-  }
-
   // Idempotent: if nothing changes, skip save and return immediately
-  if (requested === word.masteryLevel) {
-    return res.status(200).json({ success: true, data: word })
+  const nextManualMastered = requested === 'mastered'
+  if (requested === word.masteryLevel && Boolean(word.manualMastered) === nextManualMastered) {
+    return res.status(200).json({ success: true, data: withEffectiveMastery(word, await getMasteredWords(req.user._id)) })
   }
 
   word.masteryLevel = requested
+  word.manualMastered = nextManualMastered
   await word.save()
 
-  res.status(200).json({ success: true, data: word })
+  // Return the effective level: a word mastered through verified essay evidence
+  // stays mastered even when the manual flag is switched off.
+  res.status(200).json({ success: true, data: withEffectiveMastery(word, await getMasteredWords(req.user._id)) })
 })
 
 /**
@@ -318,6 +312,7 @@ export const getDueToday = asyncHandler(async (req, res) => {
     ],
   }
   if (req.query.category) query.category = req.query.category
+  if (req.query.theme) query.theme = { $regex: escapeRegex(req.query.theme), $options: 'i' }
 
   const [words, mastered] = await Promise.all([
     Vocabulary.find(query)

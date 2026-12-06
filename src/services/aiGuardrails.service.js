@@ -95,6 +95,156 @@ export function isIndexInsideQuotation(essayContent, index) {
   return openCurly > closeCurly
 }
 
+const IRREGULAR_WORD_GROUPS = [
+  ['arise', 'arose', 'arisen'],
+  ['awake', 'awoke', 'awoken'],
+  ['be', 'am', 'is', 'are', 'was', 'were', 'been', 'being'],
+  ['bear', 'bore', 'borne', 'born'],
+  ['beat', 'beaten'],
+  ['become', 'became'],
+  ['begin', 'began', 'begun', 'beginning'],
+  ['bend', 'bent'],
+  ['bind', 'bound'],
+  ['bite', 'bit', 'bitten'],
+  ['bleed', 'bled'],
+  ['blow', 'blew', 'blown'],
+  ['break', 'broke', 'broken'],
+  ['breed', 'bred'],
+  ['bring', 'brought'],
+  ['build', 'built'],
+  ['burn', 'burnt', 'burned'],
+  ['buy', 'bought'],
+  ['catch', 'caught'],
+  ['choose', 'chose', 'chosen'],
+  ['cling', 'clung'],
+  ['come', 'came'],
+  ['creep', 'crept'],
+  ['deal', 'dealt'],
+  ['dig', 'dug', 'digging'],
+  ['do', 'does', 'did', 'done'],
+  ['draw', 'drew', 'drawn'],
+  ['dream', 'dreamt', 'dreamed'],
+  ['drink', 'drank', 'drunk'],
+  ['drive', 'drove', 'driven'],
+  ['eat', 'ate', 'eaten'],
+  ['fall', 'fell', 'fallen'],
+  ['feed', 'fed'],
+  ['feel', 'felt'],
+  ['fight', 'fought'],
+  ['find', 'found'],
+  ['flee', 'fled'],
+  ['fly', 'flew', 'flown', 'flies'],
+  ['forbid', 'forbade', 'forbidden'],
+  ['forget', 'forgot', 'forgotten', 'forgetting'],
+  ['forgive', 'forgave', 'forgiven'],
+  ['freeze', 'froze', 'frozen'],
+  ['get', 'got', 'gotten', 'getting'],
+  ['give', 'gave', 'given'],
+  ['go', 'goes', 'went', 'gone'],
+  ['grind', 'ground'],
+  ['grow', 'grew', 'grown'],
+  ['hang', 'hung'],
+  ['have', 'has', 'had', 'having'],
+  ['hear', 'heard'],
+  ['hide', 'hid', 'hidden'],
+  ['hold', 'held'],
+  ['keep', 'kept'],
+  ['kneel', 'knelt'],
+  ['know', 'knew', 'known'],
+  ['lay', 'laid'],
+  ['lead', 'led'],
+  ['leap', 'leapt'],
+  ['learn', 'learnt', 'learned'],
+  ['leave', 'left'],
+  ['lend', 'lent'],
+  ['lie', 'lay', 'lain', 'lying'],
+  ['light', 'lit'],
+  ['lose', 'lost'],
+  ['make', 'made'],
+  ['mean', 'meant'],
+  ['meet', 'met'],
+  ['overcome', 'overcame'],
+  ['overtake', 'overtook', 'overtaken'],
+  ['pay', 'paid'],
+  ['prove', 'proven', 'proved'],
+  ['ride', 'rode', 'ridden'],
+  ['ring', 'rang', 'rung'],
+  ['rise', 'rose', 'risen'],
+  ['run', 'ran', 'running'],
+  ['say', 'said'],
+  ['see', 'saw', 'seen'],
+  ['seek', 'sought'],
+  ['sell', 'sold'],
+  ['send', 'sent'],
+  ['shake', 'shook', 'shaken'],
+  ['shine', 'shone'],
+  ['shoot', 'shot'],
+  ['show', 'showed', 'shown'],
+  ['shrink', 'shrank', 'shrunk'],
+  ['sing', 'sang', 'sung'],
+  ['sink', 'sank', 'sunk'],
+  ['sit', 'sat', 'sitting'],
+  ['sleep', 'slept'],
+  ['slide', 'slid'],
+  ['speak', 'spoke', 'spoken'],
+  ['spend', 'spent'],
+  ['spin', 'spun', 'spinning'],
+  ['spread'],
+  ['spring', 'sprang', 'sprung'],
+  ['stand', 'stood'],
+  ['steal', 'stole', 'stolen'],
+  ['stick', 'stuck'],
+  ['sting', 'stung'],
+  ['strike', 'struck', 'stricken'],
+  ['strive', 'strove', 'striven'],
+  ['swear', 'swore', 'sworn'],
+  ['sweep', 'swept'],
+  ['swell', 'swelled', 'swollen'],
+  ['swim', 'swam', 'swum', 'swimming'],
+  ['swing', 'swung'],
+  ['take', 'took', 'taken'],
+  ['teach', 'taught'],
+  ['tear', 'tore', 'torn'],
+  ['tell', 'told'],
+  ['think', 'thought'],
+  ['throw', 'threw', 'thrown'],
+  ['undergo', 'underwent', 'undergone'],
+  ['understand', 'understood'],
+  ['undertake', 'undertook', 'undertaken'],
+  ['wake', 'woke', 'woken'],
+  ['wear', 'wore', 'worn'],
+  ['weave', 'wove', 'woven'],
+  ['weep', 'wept'],
+  ['win', 'won', 'winning'],
+  ['wind', 'wound'],
+  ['withdraw', 'withdrew', 'withdrawn'],
+  ['withstand', 'withstood'],
+  ['write', 'wrote', 'written'],
+  ['child', 'children'],
+  ['person', 'people', 'persons'],
+  ['man', 'men'],
+  ['woman', 'women'],
+  ['foot', 'feet'],
+  ['tooth', 'teeth'],
+  ['mouse', 'mice'],
+  ['goose', 'geese'],
+  ['analysis', 'analyses'],
+  ['crisis', 'crises'],
+  ['criterion', 'criteria'],
+  ['phenomenon', 'phenomena'],
+  ['medium', 'media'],
+  ['datum', 'data'],
+]
+
+const IRREGULAR_VARIANT_MAP = new Map()
+for (const group of IRREGULAR_WORD_GROUPS) {
+  for (const form of group) {
+    const existing = IRREGULAR_VARIANT_MAP.get(form) || new Set()
+    for (const peer of group) existing.add(peer)
+    IRREGULAR_VARIANT_MAP.set(form, existing)
+  }
+}
+
 function targetWordVariants(word) {
   const w = normalizeWord(word)
   if (!w) return new Set()
@@ -103,6 +253,15 @@ function targetWordVariants(word) {
   if (w.endsWith('y') && w.length > 2) {
     variants.add(`${w.slice(0, -1)}ies`)
     variants.add(`${w.slice(0, -1)}ied`)
+  }
+  if (/[aeiou][bcdfghlmnprstvz]$/.test(w) && w.length >= 3) {
+    const last = w[w.length - 1]
+    variants.add(`${w}${last}ed`)
+    variants.add(`${w}${last}ing`)
+  }
+  const irregulars = IRREGULAR_VARIANT_MAP.get(w)
+  if (irregulars) {
+    for (const form of irregulars) variants.add(form)
   }
   return variants
 }

@@ -66,4 +66,17 @@ describe('analyzeEssay repair round', () => {
     expect(analysis.isFallback).toBe(true)
     expect(completeThroughRelay).toHaveBeenCalledTimes(1)
   })
+
+  it('recovers from AI_REQUEST_KEY_REUSED by scoping the requestId to the current input fingerprint', async () => {
+    completeThroughRelay
+      .mockRejectedValueOnce(Object.assign(new Error('This idempotency key was already used for different AI input.'), { status: 409, code: 'AI_REQUEST_KEY_REUSED' }))
+      .mockResolvedValueOnce(reply(JSON.stringify(VALID)))
+
+    const analysis = await analyzeEssay(ESSAY, null, '', null, 'essay-reanalyze:e1:0:vi', 'vi')
+
+    expect(analysis.isFallback).toBe(false)
+    expect(completeThroughRelay).toHaveBeenCalledTimes(2)
+    expect(completeThroughRelay.mock.calls[0][0].requestId).toBe('essay-reanalyze:e1:0:vi')
+    expect(completeThroughRelay.mock.calls[1][0].requestId).toMatch(/^essay-reanalyze:e1:0:vi:[a-f0-9]{8}$/)
+  })
 })

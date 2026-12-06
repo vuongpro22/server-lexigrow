@@ -48,6 +48,12 @@ export const getWritingPromptForSession = asyncHandler(async (req, res) => {
 
   try {
     const result = await generateWritingPrompt(session, { bypassCache })
+    if (result?.prompt && session.promptTopic !== result.prompt) {
+      await LearningSession.updateOne(
+        { _id: session._id },
+        { $set: { promptTopic: result.prompt } },
+      ).catch((persistErr) => console.warn('[WritingPrompt] Failed to persist promptTopic:', persistErr.message))
+    }
     res.json({
       success: true,
       data: {
@@ -60,6 +66,12 @@ export const getWritingPromptForSession = asyncHandler(async (req, res) => {
     // Cuối cùng vẫn fail → trả fallback thẳng, không 500
     console.error('[WritingPrompt] Generation failed, using fallback:', err.message)
     const fallback = generateFallbackWritingPrompt(session)
+    if (fallback?.prompt && session.promptTopic !== fallback.prompt) {
+      await LearningSession.updateOne(
+        { _id: session._id },
+        { $set: { promptTopic: fallback.prompt } },
+      ).catch((persistErr) => console.warn('[WritingPrompt] Failed to persist fallback promptTopic:', persistErr.message))
+    }
     res.json({
       success: true,
       data: {
