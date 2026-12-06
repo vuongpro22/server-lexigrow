@@ -173,7 +173,7 @@ export const waterGarden = asyncHandler(async (req, res) => {
   // its own log so the daily limit can be enforced, and it never touches
   // Vocabulary.masteryLevel or the evidence pipeline.
   const { tier } = await getUserEffectiveTier(req.user)
-  const limit = tier === 'pro' ? 20 : tier === 'plus' ? 8 : 3
+  const limit = (tier === 'pro' || tier === 'ultra') ? 20 : tier === 'plus' ? 8 : 3
   const zone = req.user.learningProfile?.timezone || 'Asia/Ho_Chi_Minh'
   const day = dayKey(new Date(), zone)
 
