@@ -31,6 +31,7 @@ async function logAICall({ model, action, duration, status, usage, cost, provide
 
     await AILog.create({
       model: model || 'unknown',
+      action: action || 'practice_question_generation',
       provider: provider || '',
       requestId: requestId || '',
       tokensUsed: { promptTokens, completionTokens, totalTokens },
