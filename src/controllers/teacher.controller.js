@@ -644,6 +644,7 @@ export const getClassLeaderboard = asyncHandler(async (req, res) => {
 
     return {
       ...(isStudentViewer ? {} : { studentId: student._id }),
+      studentName: student.name || student.email || '',
       anonymousNickname: anonName,
       essaysCompleted: essayCount,
       vocabAccumulated: vocabCount,

@@ -87,10 +87,13 @@ describe('Class Leaderboard Privacy Protection', () => {
 
     for (const item of res.body.data) {
       expect(item.studentId).toBeUndefined()
+      expect(item.studentName).toBeDefined()
       expect(item.anonymousNickname).toBeDefined()
       expect(item.rank).toBeDefined()
       expect(typeof item.isCurrentUser).toBe('boolean')
     }
+
+    expect(res.body.data.map((item) => item.studentName).sort()).toEqual(['Alice Viewer', 'Bob Peer'])
 
     const selfItem = res.body.data.find((item) => item.isCurrentUser === true)
     const peerItem = res.body.data.find((item) => item.isCurrentUser === false)
@@ -112,6 +115,8 @@ describe('Class Leaderboard Privacy Protection', () => {
 
     for (const item of res.body.data) {
       expect(item.studentId).toBeDefined()
+      expect(item.studentName).toBeDefined()
     }
+    expect(res.body.data.map((item) => item.studentName).sort()).toEqual(['Alice Viewer', 'Bob Peer'])
   })
 })
